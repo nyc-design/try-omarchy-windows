@@ -202,7 +202,7 @@
       },
       {
         "file": "patches/virglrenderer/0012-log-venus-resource-and-host-memory-failures.patch",
-        "sha256": "225d56906cf4315eb3560de82397c127f0099c09475badff6b9fd4229b40b162"
+        "sha256": "9d7774c66ea4344d81746d0ba131ce768c15cf2ebf53a4a1e0436ed01ef8404f"
       }
     ]
   }

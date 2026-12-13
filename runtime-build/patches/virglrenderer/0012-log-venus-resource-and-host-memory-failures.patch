@@ -1,14 +1,55 @@
-From 4866e2b8e6c38e0545dd7286ca3da2b926cbb8be Mon Sep 17 00:00:00 2001
+From cde28ec61a59cc69b15b6fa74814205dc0f8c951 Mon Sep 17 00:00:00 2001
 From: nyc-design <neil@tapiavala.com>
 Date: Sun, 13 Dec 2026 06:23:26 +0000
 Subject: [PATCH 12/12] venus: log why creating a resource or importing host
  memory fails
 
+The in-process render server dropped every Venus log message. Write them
+to GAMER_VKR_LOG_FILE when it is set, and log the failure paths of
+resource creation and host memory import.
 ---
- src/venus/vkr_context.c       | 6 ++++++
- src/venus/vkr_device_memory.c | 5 ++++-
- 2 files changed, 10 insertions(+), 1 deletion(-)
+ src/proxy/proxy_server.c      | 19 ++++++++++++++++++-
+ src/venus/vkr_context.c       |  6 ++++++
+ src/venus/vkr_device_memory.c |  5 ++++-
+ 3 files changed, 28 insertions(+), 2 deletions(-)
 
+diff --git a/src/proxy/proxy_server.c b/src/proxy/proxy_server.c
+index 2c09ede..a16c5e0 100644
+--- a/src/proxy/proxy_server.c
++++ b/src/proxy/proxy_server.c
+@@ -9,6 +9,9 @@
+ #include <winsock2.h>
+ #include <windows.h>
+ #include <errno.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
+ #include <io.h>
+ #include "mman_win32.h"
+ #else
+@@ -299,7 +302,21 @@ server_cb_debug_logger(UNUSED enum virgl_log_level_flags log_level,
+                        const char *message,
+                        UNUSED void *user_data)
+ {
+-   (void)message;
++   /* The in-process server used to drop every Venus message. Write them to
++    * GAMER_VKR_LOG_FILE when it is set, so export and probe failures show. */
++   static FILE *log_file;
++   static bool log_file_opened;
++   if (!log_file_opened) {
++      const char *path = getenv("GAMER_VKR_LOG_FILE");
++      log_file = path && *path ? fopen(path, "a") : NULL;
++      log_file_opened = true;
++   }
++   if (log_file) {
++      fputs(message, log_file);
++      if (!*message || message[strlen(message) - 1] != '\n')
++         fputc('\n', log_file);
++      fflush(log_file);
++   }
+ }
+ 
+ static const struct vkr_renderer_callbacks server_vkr_cbs = {
 diff --git a/src/venus/vkr_context.c b/src/venus/vkr_context.c
 index 1593065..f9cd62b 100644
 --- a/src/venus/vkr_context.c
