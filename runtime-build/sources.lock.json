@@ -207,6 +207,10 @@
       {
         "file": "patches/virglrenderer/0013-encode-from-gpu-planes-through-dx-interop.patch",
         "sha256": "1fc79b9c10555489392126183689d9fb2b591e68a983ebc6319813ff28d28009"
+      },
+      {
+        "file": "patches/virglrenderer/0014-honour-guest-crop-and-idr-period-in-encoder.patch",
+        "sha256": "8b4b44af38db3aabe439e2c41189097c704dac91bbb90c464a7c54bc03d32380"
       }
     ]
   }

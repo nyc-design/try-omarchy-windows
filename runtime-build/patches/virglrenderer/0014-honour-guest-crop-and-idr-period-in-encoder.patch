@@ -1,0 +1,131 @@
+From 2a67f170c6635ba1846584c7def802c9c16b3ae8 Mon Sep 17 00:00:00 2001
+From: nyc-design <neil@tapiavala.com>
+Date: Sun, 13 Dec 2026 08:15:00 +0000
+Subject: [PATCH] virgl_video_win32: honour the guest's cropping and IDR period
+ when encoding
+
+---
+ src/vrend/virgl_video_win32.c           | 48 +++++++++++++++++++++++--
+ src/vrend/virgl_video_win32_gpu_input.h |  2 ++
+ 2 files changed, 47 insertions(+), 3 deletions(-)
+
+diff --git a/src/vrend/virgl_video_win32.c b/src/vrend/virgl_video_win32.c
+index 7bf7a32..0f4c749 100644
+--- a/src/vrend/virgl_video_win32.c
++++ b/src/vrend/virgl_video_win32.c
+@@ -4609,12 +4609,20 @@ static void encoder_extract_hints(struct virgl_video_codec *codec,
+                                   uint32_t *out_bitrate,
+                                   uint32_t *out_fps_num,
+                                   uint32_t *out_fps_den,
+-                                  bool *out_force_keyframe)
++                                  bool *out_force_keyframe,
++                                  uint32_t *out_width,
++                                  uint32_t *out_height,
++                                  uint32_t *out_gop_size)
+ {
+     uint32_t bitrate = codec->encoder_bitrate;
+     uint32_t num = codec->encoder_fps_num;
+     uint32_t den = codec->encoder_fps_den;
+     bool kf = false;
++    /* Gamer: the codec is created at the macroblock-aligned size (1080p as
++     * 1920x1088). The guest's cropping offsets, in 2-sample units for 4:2:0,
++     * give the display size, which the MF encoder then crops in its own SPS. */
++    uint32_t width = codec->encoder_width, height = codec->encoder_height;
++    uint32_t gop_size = 0;
+ 
+     switch (codec->profile) {
+     case PIPE_VIDEO_PROFILE_MPEG4_AVC_BASELINE:
+@@ -4632,6 +4640,13 @@ static void encoder_extract_hints(struct virgl_video_codec *codec,
+         /* pipe_h2645_enc_picture_type: 0=P,1=B,2=I,3=IDR,4=SKIP (per Mesa) */
+         if (d->picture_type == 2 /* I */ || d->picture_type == 3 /* IDR */)
+             kf = true;
++        if (d->seq.enc_frame_cropping_flag) {
++            width -= 2 * (d->seq.enc_frame_crop_left_offset +
++                          d->seq.enc_frame_crop_right_offset);
++            height -= 2 * (d->seq.enc_frame_crop_top_offset +
++                           d->seq.enc_frame_crop_bottom_offset);
++        }
++        gop_size = d->intra_idr_period;
+         break;
+     }
+     case PIPE_VIDEO_PROFILE_HEVC_MAIN:
+@@ -4645,6 +4660,9 @@ static void encoder_extract_hints(struct virgl_video_codec *codec,
+         }
+         if (d->picture_type == 2 || d->picture_type == 3)
+             kf = true;
++        width -= 2 * (d->seq.conf_win_left_offset + d->seq.conf_win_right_offset);
++        height -= 2 * (d->seq.conf_win_top_offset + d->seq.conf_win_bottom_offset);
++        gop_size = d->seq.intra_period;
+         break;
+     }
+     default:
+@@ -4655,6 +4673,16 @@ static void encoder_extract_hints(struct virgl_video_codec *codec,
+     *out_fps_num = num;
+     *out_fps_den = den;
+     *out_force_keyframe = kf;
++    /* Ignore offsets that would leave an odd or empty frame. */
++    if (width && height && width <= codec->encoder_width &&
++        height <= codec->encoder_height && !(width & 1) && !(height & 1)) {
++        *out_width = width;
++        *out_height = height;
++    } else {
++        *out_width = codec->encoder_width;
++        *out_height = codec->encoder_height;
++    }
++    *out_gop_size = gop_size;
+ }
+ 
+ static int encode_one_frame(struct virgl_video_codec *codec,
+@@ -4663,13 +4691,14 @@ static int encode_one_frame(struct virgl_video_codec *codec,
+ {
+     HRESULT hr;
+     IMFSample *in_sample = NULL;
+-    uint32_t bitrate, fps_num, fps_den;
++    uint32_t bitrate, fps_num, fps_den, width, height, gop_size;
+     bool kf = false;
+ 
+     if (!codec->encoder_mft)
+         return -ENOSYS;
+ 
+-    encoder_extract_hints(codec, desc, &bitrate, &fps_num, &fps_den, &kf);
++    encoder_extract_hints(codec, desc, &bitrate, &fps_num, &fps_den, &kf,
++                          &width, &height, &gop_size);
+ 
+     /* Re-negotiate output type if the rate/fps changed appreciably. The MFT
+      * will reject SetOutputType once streaming has begun on most drivers; we
+@@ -4686,6 +4715,19 @@ static int encode_one_frame(struct virgl_video_codec *codec,
+             codec->encoder_fps_den = fps_den;
+             changed = true;
+         }
++        /* The GPU input planes and NV12 ring are created on the first frame,
++         * after this point, so they take the cropped size too. */
++        if (width != codec->encoder_width || height != codec->encoder_height) {
++            codec->encoder_width = width;
++            codec->encoder_height = height;
++            changed = true;
++        }
++        /* Match the guest's IDR period, so the encoder's default GOP (one
++         * second on AMD) adds no key frames between the guest's forced ones. */
++        gamer_codec_api_set(codec, &gamer_CODECAPI_AVEncMPVGOPSize, gop_size);
++        virgl_info("virgl_video_win32: encoder stream %ux%u %u/%u fps "
++                   "%u bps gop %u\n", width, height, fps_num, fps_den,
++                   bitrate, gop_size);
+         if (changed)
+             encoder_set_types(codec);
+         hr = encoder_start_streaming(codec);
+diff --git a/src/vrend/virgl_video_win32_gpu_input.h b/src/vrend/virgl_video_win32_gpu_input.h
+index 4c5a273..8738678 100644
+--- a/src/vrend/virgl_video_win32_gpu_input.h
++++ b/src/vrend/virgl_video_win32_gpu_input.h
+@@ -21,6 +21,8 @@ DEFINE_GUID(gamer_CODECAPI_AVEncCommonRateControlMode,
+     0x1c0608e9, 0x370c, 0x4710, 0x8a, 0x58, 0xcb, 0x61, 0x81, 0xc4, 0x24, 0x23);
+ DEFINE_GUID(gamer_CODECAPI_AVEncMPVDefaultBPictureCount,
+     0x8d390aac, 0xdc5c, 0x4200, 0xb5, 0x7f, 0x81, 0x4d, 0x04, 0xba, 0xba, 0xb2);
++DEFINE_GUID(gamer_CODECAPI_AVEncMPVGOPSize,
++    0x95f31b26, 0x95a4, 0x41aa, 0x93, 0x03, 0x24, 0x6a, 0x7f, 0xc6, 0xee, 0xf1);
+ DEFINE_GUID(gamer_CODECAPI_AVEncVideoForceKeyFrame,
+     0x398c1b98, 0x8353, 0x475a, 0x9e, 0xf2, 0x8f, 0x26, 0x5d, 0x26, 0x03, 0x45);
+ 
+-- 
+2.56.1
+
