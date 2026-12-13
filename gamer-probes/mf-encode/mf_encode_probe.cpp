@@ -250,8 +250,10 @@ static LONG WINAPI ReportCrash(EXCEPTION_POINTERS *info) {
 
 #include "gl_planes.h"
 
-// Usage: mf_encode_probe.exe [output.h264] [width] [height] [fps] [vp|gl]
-// "vp" makes NV12 with the D3D11 video processor (gate D3); "gl" makes it from GL planes (gate D4.1).
+// Usage: mf_encode_probe.exe [output.h264] [width] [height] [fps] [vp|gl|glkmt|gldx]
+// "vp" makes NV12 with the D3D11 video processor (gate D3). The "gl" sources make it from GL planes
+// (gate D4.1), shared through GL_EXT_memory_object_win32 with an NT handle (gl) or a KMT handle
+// (glkmt), or through WGL_NV_DX_interop2 (gldx).
 int main(int argc, char **argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     AddVectoredExceptionHandler(1, ReportCrash);
@@ -259,14 +261,16 @@ int main(int argc, char **argv) {
     UINT width = argc > 2 ? (UINT)atoi(argv[2]) : 1280;
     UINT height = argc > 3 ? (UINT)atoi(argv[3]) : 720;
     UINT fps = argc > 4 ? (UINT)atoi(argv[4]) : 60;
-    bool use_gl = argc > 5 && std::strcmp(argv[5], "gl") == 0;
-    std::printf("gamer mf_encode_probe %ux%u@%u source=%s -> %s\n", width, height, fps, use_gl ? "gl" : "vp",
+    std::string source_name = argc > 5 ? argv[5] : "vp";
+    bool use_gl = source_name != "vp";
+    std::printf("gamer mf_encode_probe %ux%u@%u source=%s -> %s\n", width, height, fps, source_name.c_str(),
                 output_path);
 
     CHECK("CoInitializeEx", CoInitializeEx(nullptr, COINIT_MULTITHREADED));
     CHECK("MFStartup", MFStartup(MF_VERSION));
 
     GlPlaneSource gl_source;
+    gl_source.interop_mode = source_name == "glkmt" ? "kmt" : source_name == "gldx" ? "dx" : "nt";
     if (use_gl) gl_source.InitGl();
     DXGI_ADAPTER_DESC1 adapter_desc = {};
     ComPtr<IDXGIAdapter1> adapter = use_gl ? gl_source.MatchingAdapter(&adapter_desc) : PickAdapter(&adapter_desc);

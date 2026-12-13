@@ -35,7 +35,13 @@ typedef unsigned __int64 GLuint64;
     X(void, glCopyImageSubData,                                                                             \
       (GLuint, GLenum, GLint, GLint, GLint, GLint, GLuint, GLenum, GLint, GLint, GLint, GLint, GLsizei,     \
        GLsizei, GLsizei))                                                                                   \
-    X(const GLubyte *, glGetStringi, (GLenum, GLuint))
+    X(const GLubyte *, glGetStringi, (GLenum, GLuint))                                                      \
+    X(HANDLE, wglDXOpenDeviceNV, (void *))                                                                  \
+    X(HANDLE, wglDXRegisterObjectNV, (HANDLE, void *, GLuint, GLenum, GLenum))                              \
+    X(BOOL, wglDXLockObjectsNV, (HANDLE, GLint, HANDLE *))                                                  \
+    X(BOOL, wglDXUnlockObjectsNV, (HANDLE, GLint, HANDLE *))
+#define WGL_ACCESS_READ_WRITE_NV 0x0001
+#define GL_HANDLE_TYPE_D3D11_IMAGE_KMT_EXT 0x958C
 
 #define DECLARE_GL(ret, name, args) typedef ret(APIENTRY *PFN_##name) args; static PFN_##name name;
 GL_FUNCTIONS(DECLARE_GL)
@@ -60,6 +66,7 @@ struct SharedPlane {
     GLuint gl_texture = 0;
     GLuint gl_source = 0;    // stands in for vrend's plane texture
     GLuint gl_framebuffer = 0;
+    HANDLE dx_object = nullptr;
     UINT width = 0, height = 0;
 };
 
@@ -68,6 +75,8 @@ struct GlPlaneSource {
     HDC device_context = nullptr;
     HGLRC gl_context = nullptr;
     bool has_keyed_mutex = false;
+    std::string interop_mode = "nt";
+    HANDLE dx_interop_device = nullptr;
     LUID gl_luid = {};
     bool has_luid = false;
     ComPtr<ID3D11Device> device;
@@ -119,9 +128,12 @@ struct GlPlaneSource {
         auto get_wgl_extensions = (PFN_wglGetExtensionsStringARB)wglGetProcAddress("wglGetExtensionsStringARB");
         const char *wgl_extensions = get_wgl_extensions ? get_wgl_extensions(device_context) : "";
         std::printf("  WGL_NV_DX_interop2=%d\n", std::strstr(wgl_extensions, "WGL_NV_DX_interop2") != nullptr);
-        if (!HasExtension("GL_EXT_memory_object_win32") || !glImportMemoryWin32HandleEXT || !glCopyImageSubData ||
-            !glTexStorageMem2DEXT || !glCreateMemoryObjectsEXT || !glTexStorage2D || !glGenFramebuffers) {
-            std::printf("FAIL stage=gl_extensions GL_EXT_memory_object_win32 or copy_image missing\n");
+        bool memory_object_ready = HasExtension("GL_EXT_memory_object_win32") && glImportMemoryWin32HandleEXT &&
+                                   glTexStorageMem2DEXT && glCreateMemoryObjectsEXT;
+        bool dx_interop_ready = wglDXOpenDeviceNV && wglDXRegisterObjectNV && wglDXLockObjectsNV;
+        if ((interop_mode == "dx" ? !dx_interop_ready : !memory_object_ready) || !glCopyImageSubData ||
+            !glTexStorage2D || !glGenFramebuffers) {
+            std::printf("FAIL stage=gl_extensions interop=%s missing\n", interop_mode.c_str());
             std::exit(1);
         }
         has_keyed_mutex = HasExtension("GL_EXT_win32_keyed_mutex") && glAcquireKeyedMutexWin32EXT;
@@ -176,33 +188,54 @@ struct GlPlaneSource {
         desc.Format = format;
         desc.SampleDesc.Count = 1;
         desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
-        desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED_NTHANDLE |
-                         (has_keyed_mutex ? D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX : D3D11_RESOURCE_MISC_SHARED);
+        // "nt" and "kmt" share the texture for GL_EXT_memory_object_win32; "dx" uses WGL_NV_DX_interop2,
+        // which registers an ordinary D3D11 texture.
+        if (interop_mode == "nt")
+            desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED;
+        else if (interop_mode == "kmt")
+            desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
         CHECK("CreateTexture2D(shared plane)", device->CreateTexture2D(&desc, nullptr, &plane.texture));
         CHECK("CreateShaderResourceView", device->CreateShaderResourceView(plane.texture.Get(), nullptr, &plane.view));
-        if (has_keyed_mutex) CHECK("QI IDXGIKeyedMutex", plane.texture.As(&plane.keyed_mutex));
-        ComPtr<IDXGIResource1> resource;
-        CHECK("QI IDXGIResource1", plane.texture.As(&resource));
-        HANDLE shared_handle = nullptr;
-        CHECK("CreateSharedHandle", resource->CreateSharedHandle(
-                                        nullptr, DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE, nullptr,
-                                        &shared_handle));
-
-        glCreateMemoryObjectsEXT(1, &plane.memory_object);
-        GLint dedicated = GL_TRUE;
-        glMemoryObjectParameterivEXT(plane.memory_object, GL_DEDICATED_MEMORY_OBJECT_EXT, &dedicated);
-        glImportMemoryWin32HandleEXT(plane.memory_object, (GLuint64)plane_width * plane_height * bytes_per_pixel * 2,
-                                     GL_HANDLE_TYPE_D3D11_IMAGE_EXT, shared_handle);
         glGenTextures(1, &plane.gl_texture);
-        glBindTexture(GL_TEXTURE_2D, plane.gl_texture);
-        glTexStorageMem2DEXT(GL_TEXTURE_2D, 1, gl_format, plane_width, plane_height, plane.memory_object, 0);
-        GLenum import_error = glGetError();
-        std::printf("import plane %ux%u gl_error=0x%x\n", plane_width, plane_height, import_error);
-        if (import_error != GL_NO_ERROR) {
-            std::printf("FAIL stage=glTexStorageMem2DEXT\n");
-            std::exit(1);
+        if (interop_mode == "dx") {
+            plane.dx_object = wglDXRegisterObjectNV(dx_interop_device, plane.texture.Get(), plane.gl_texture,
+                                                    GL_TEXTURE_2D, WGL_ACCESS_READ_WRITE_NV);
+            std::printf("wglDXRegisterObjectNV plane %ux%u -> %p err=%lu\n", plane_width, plane_height,
+                        plane.dx_object, plane.dx_object ? 0 : GetLastError());
+            if (!plane.dx_object) {
+                std::printf("FAIL stage=wglDXRegisterObjectNV\n");
+                std::exit(1);
+            }
+        } else {
+            HANDLE shared_handle = nullptr;
+            GLenum handle_type = GL_HANDLE_TYPE_D3D11_IMAGE_EXT;
+            if (interop_mode == "nt") {
+                ComPtr<IDXGIResource1> resource;
+                CHECK("QI IDXGIResource1", plane.texture.As(&resource));
+                CHECK("CreateSharedHandle",
+                      resource->CreateSharedHandle(nullptr, DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE,
+                                                   nullptr, &shared_handle));
+            } else {
+                ComPtr<IDXGIResource> resource;
+                CHECK("QI IDXGIResource", plane.texture.As(&resource));
+                CHECK("GetSharedHandle", resource->GetSharedHandle(&shared_handle));
+                handle_type = GL_HANDLE_TYPE_D3D11_IMAGE_KMT_EXT;
+            }
+            glCreateMemoryObjectsEXT(1, &plane.memory_object);
+            GLint dedicated = GL_TRUE;
+            glMemoryObjectParameterivEXT(plane.memory_object, GL_DEDICATED_MEMORY_OBJECT_EXT, &dedicated);
+            glImportMemoryWin32HandleEXT(plane.memory_object, (GLuint64)plane_width * plane_height * bytes_per_pixel,
+                                         handle_type, shared_handle);
+            glBindTexture(GL_TEXTURE_2D, plane.gl_texture);
+            glTexStorageMem2DEXT(GL_TEXTURE_2D, 1, gl_format, plane_width, plane_height, plane.memory_object, 0);
+            GLenum import_error = glGetError();
+            std::printf("import plane %ux%u gl_error=0x%x\n", plane_width, plane_height, import_error);
+            if (import_error != GL_NO_ERROR) {
+                std::printf("FAIL stage=glTexStorageMem2DEXT\n");
+                std::exit(1);
+            }
+            if (interop_mode == "nt") CloseHandle(shared_handle);
         }
-        CloseHandle(shared_handle);
 
         glGenTextures(1, &plane.gl_source);
         glBindTexture(GL_TEXTURE_2D, plane.gl_source);
@@ -217,6 +250,15 @@ struct GlPlaneSource {
     }
 
     void Init(UINT frame_width, UINT frame_height) {
+        if (interop_mode == "dx") {
+            dx_interop_device = wglDXOpenDeviceNV(device.Get());
+            std::printf("wglDXOpenDeviceNV -> %p err=%lu\n", dx_interop_device,
+                        dx_interop_device ? 0 : GetLastError());
+            if (!dx_interop_device) {
+                std::printf("FAIL stage=wglDXOpenDeviceNV\n");
+                std::exit(1);
+            }
+        }
         width = frame_width;
         height = frame_height;
         auto vs = Compile(kFullscreenVs, "vs_5_0");
@@ -277,6 +319,11 @@ struct GlPlaneSource {
     ComPtr<ID3D11Texture2D> Render(int frame_index) {
         auto gl_start = std::chrono::steady_clock::now();
         RenderGlPlanes(frame_index);
+        HANDLE dx_objects[2] = {luma.dx_object, chroma.dx_object};
+        if (interop_mode == "dx" && !wglDXLockObjectsNV(dx_interop_device, 2, dx_objects)) {
+            std::printf("FAIL stage=wglDXLockObjectsNV frame=%d err=%lu\n", frame_index, GetLastError());
+            std::exit(1);
+        }
         if (has_keyed_mutex) {
             if (!glAcquireKeyedMutexWin32EXT(luma.memory_object, 0, 1000) ||
                 !glAcquireKeyedMutexWin32EXT(chroma.memory_object, 0, 1000)) {
@@ -287,7 +334,12 @@ struct GlPlaneSource {
         for (SharedPlane *plane : {&luma, &chroma})
             glCopyImageSubData(plane->gl_source, GL_TEXTURE_2D, 0, 0, 0, 0, plane->gl_texture, GL_TEXTURE_2D, 0, 0,
                                0, 0, plane->width, plane->height, 1);
-        if (has_keyed_mutex) {
+        if (interop_mode == "dx") {
+            if (!wglDXUnlockObjectsNV(dx_interop_device, 2, dx_objects)) {
+                std::printf("FAIL stage=wglDXUnlockObjectsNV frame=%d err=%lu\n", frame_index, GetLastError());
+                std::exit(1);
+            }
+        } else if (has_keyed_mutex) {
             glReleaseKeyedMutexWin32EXT(luma.memory_object, 1);
             glReleaseKeyedMutexWin32EXT(chroma.memory_object, 1);
             glFlush();
