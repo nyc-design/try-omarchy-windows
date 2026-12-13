@@ -264,6 +264,8 @@ int main(int argc, char **argv) {
     CHECK("ResetDevice", device_manager->ResetDevice(source.device.Get(), reset_token));
 
     ComPtr<IMFActivate> activate = FindHardwareEncoder(adapter_desc.AdapterLuid);
+    // Diagnostic: AMD's encoder activation crashed with a WGL context current on this thread.
+    if (use_gl) std::printf("release GL context for encoder setup: %d\n", wglMakeCurrent(nullptr, nullptr));
     ComPtr<IMFTransform> encoder;
     CHECK("ActivateObject", activate->ActivateObject(IID_PPV_ARGS(&encoder)));
 
@@ -340,6 +342,8 @@ int main(int argc, char **argv) {
     CHECK("QI IMFMediaEventGenerator", encoder.As(&events));
     CHECK("BEGIN_STREAMING", encoder->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0));
     CHECK("START_OF_STREAM", encoder->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0));
+    if (use_gl) std::printf("make GL context current again: %d\n",
+                            wglMakeCurrent(gl_source.device_context, gl_source.gl_context));
 
     FILE *output_file = nullptr;
     fopen_s(&output_file, output_path, "wb");
