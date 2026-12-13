@@ -97,6 +97,7 @@ static ComPtr<IMFActivate> FindHardwareEncoder(LUID adapter_luid) {
         activates[index]->Release();
     }
     CoTaskMemFree(activates);
+    std::printf("encoder enumeration done\n");
     if (!first) {
         std::printf("FAIL stage=FindHardwareEncoder none\n");
         std::exit(1);
@@ -217,12 +218,26 @@ static std::vector<int> NalTypes(const BYTE *data, DWORD length) {
     return types;
 }
 
+// Prints the module and offset of an unhandled crash, so a fault inside a driver DLL is named.
+static LONG WINAPI ReportCrash(EXCEPTION_POINTERS *info) {
+    void *address = info->ExceptionRecord->ExceptionAddress;
+    HMODULE module = nullptr;
+    char module_name[MAX_PATH] = "?";
+    if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           (LPCSTR)address, &module))
+        GetModuleFileNameA(module, module_name, MAX_PATH);
+    std::printf("CRASH code=0x%08lx at %s+0x%llx\n", info->ExceptionRecord->ExceptionCode, module_name,
+                (unsigned long long)((char *)address - (char *)module));
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+
 #include "gl_planes.h"
 
 // Usage: mf_encode_probe.exe [output.h264] [width] [height] [fps] [vp|gl]
 // "vp" makes NV12 with the D3D11 video processor (gate D3); "gl" makes it from GL planes (gate D4.1).
 int main(int argc, char **argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
+    SetUnhandledExceptionFilter(ReportCrash);
     const char *output_path = argc > 1 ? argv[1] : "mf-probe.h264";
     UINT width = argc > 2 ? (UINT)atoi(argv[2]) : 1280;
     UINT height = argc > 3 ? (UINT)atoi(argv[3]) : 720;
@@ -266,6 +281,7 @@ int main(int argc, char **argv) {
     ComPtr<IMFActivate> activate = FindHardwareEncoder(adapter_desc.AdapterLuid);
     // Diagnostic: AMD's encoder activation crashed with a WGL context current on this thread.
     if (use_gl) std::printf("release GL context for encoder setup: %d\n", wglMakeCurrent(nullptr, nullptr));
+    std::printf("ActivateObject...\n");
     ComPtr<IMFTransform> encoder;
     CHECK("ActivateObject", activate->ActivateObject(IID_PPV_ARGS(&encoder)));
 
