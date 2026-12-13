@@ -1,0 +1,53 @@
+From 4866e2b8e6c38e0545dd7286ca3da2b926cbb8be Mon Sep 17 00:00:00 2001
+From: nyc-design <neil@tapiavala.com>
+Date: Sun, 13 Dec 2026 06:23:26 +0000
+Subject: [PATCH 12/12] venus: log why creating a resource or importing host
+ memory fails
+
+---
+ src/venus/vkr_context.c       | 6 ++++++
+ src/venus/vkr_device_memory.c | 5 ++++-
+ 2 files changed, 10 insertions(+), 1 deletion(-)
+
+diff --git a/src/venus/vkr_context.c b/src/venus/vkr_context.c
+index 1593065..f9cd62b 100644
+--- a/src/venus/vkr_context.c
++++ b/src/venus/vkr_context.c
+@@ -330,11 +330,17 @@ vkr_context_create_resource_from_device_memory(struct vkr_context *ctx,
+    struct vkr_device_memory *mem = likely(mem_entry) ? mem_entry->data : NULL;
+    mtx_unlock(&ctx->object_mutex);
+    if (!mem || mem->base.type != VK_OBJECT_TYPE_DEVICE_MEMORY) {
++      vkr_log("create resource %u: no device memory for blob id %llu", res_id,
++              (unsigned long long)blob_id);
+       return false;
+    }
+ 
+    struct virgl_context_blob blob;
+    if (!vkr_device_memory_export_blob(mem, blob_size, blob_flags, &blob)) {
++      vkr_log("create resource %u: export failed (type %u flags 0x%x size %llu "
++              "blob flags 0x%x valid fd types 0x%x)",
++              res_id, mem->memory_type_index, mem->property_flags,
++              (unsigned long long)blob_size, blob_flags, mem->valid_fd_types);
+       return false;
+    }
+ 
+diff --git a/src/venus/vkr_device_memory.c b/src/venus/vkr_device_memory.c
+index 4be15d3..789ce5b 100644
+--- a/src/venus/vkr_device_memory.c
++++ b/src/venus/vkr_device_memory.c
+@@ -462,8 +462,11 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+    if (physical_dev->host_external_memory_host && !might_export && !res_info &&
+        (property_flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) {
+       args->ret = vkr_host_memory_create(dev, alloc_info, &host_memory, &local_host_import);
+-      if (args->ret != VK_SUCCESS)
++      if (args->ret != VK_SUCCESS) {
++         vkr_log("vkAllocateMemory: host memory import failed for type %u (%d)",
++                 mem_type_index, args->ret);
+          return;
++      }
+    } else
+ #endif
+    if ((property_flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) && !res_info) {
+-- 
+2.56.1
+

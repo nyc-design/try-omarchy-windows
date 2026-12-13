@@ -1,0 +1,146 @@
+From 60c5df0df3689be0832aa372f659407171068bcb Mon Sep 17 00:00:00 2001
+From: nyc-design <neil@tapiavala.com>
+Date: Sun, 13 Dec 2026 06:23:26 +0000
+Subject: [PATCH 11/12] venus: probe which host-visible types accept imported
+ Windows mappings
+
+On Windows the guest maps host-visible Venus memory through a file mapping
+imported with VK_EXT_external_memory_host. A host-visible type the driver
+cannot back with such a mapping, such as AMD's device-local BAR type, has
+no blob the guest can map. Probe the importable types once per physical
+device and log them. With GAMER_VKR_HIDE_UNIMPORTABLE=1, advertise the
+unimportable types without host visibility; type indices do not change.
+---
+ src/venus/vkr_physical_device.c | 109 ++++++++++++++++++++++++++++++++
+ 1 file changed, 109 insertions(+)
+
+diff --git a/src/venus/vkr_physical_device.c b/src/venus/vkr_physical_device.c
+index 7e8d511..56319dd 100644
+--- a/src/venus/vkr_physical_device.c
++++ b/src/venus/vkr_physical_device.c
+@@ -181,6 +181,113 @@ vkr_physical_device_init_id_properties(struct vkr_physical_device *physical_dev)
+    vk->GetPhysicalDeviceProperties2(handle, &props2);
+ }
+ 
++#ifdef _WIN32
++/* On Windows, the guest maps host-visible Venus memory through a file mapping
++ * imported with VK_EXT_external_memory_host (vkr_host_memory_create). A
++ * host-visible type that the driver cannot back with such a mapping, such as
++ * AMD's device-local BAR type, has no blob the guest can map. Probe which types
++ * accept an imported mapping and log the result. With GAMER_VKR_HIDE_UNIMPORTABLE=1,
++ * advertise the unimportable types as not host-visible; type indices do not change.
++ */
++static void
++vkr_physical_device_hide_unimportable_host_visible_types(
++   struct vkr_physical_device *physical_dev)
++{
++   struct vn_physical_device_proc_table *vk = &physical_dev->proc_table;
++   VkPhysicalDevice handle = physical_dev->base.handle.physical_device;
++   const char *hide = getenv("GAMER_VKR_HIDE_UNIMPORTABLE");
++   const bool hide_unimportable = hide && *hide && strcmp(hide, "0");
++
++   const float priority = 1.0f;
++   const char *extension = "VK_EXT_external_memory_host";
++   const VkDeviceQueueCreateInfo queue_info = {
++      .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
++      .queueFamilyIndex = 0,
++      .queueCount = 1,
++      .pQueuePriorities = &priority,
++   };
++   const VkDeviceCreateInfo device_info = {
++      .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
++      .queueCreateInfoCount = 1,
++      .pQueueCreateInfos = &queue_info,
++      .enabledExtensionCount = 1,
++      .ppEnabledExtensionNames = &extension,
++   };
++   VkDevice device;
++   VkResult result = vk->CreateDevice(handle, &device_info, NULL, &device);
++   if (result != VK_SUCCESS) {
++      vkr_log("host pointer probe: vkCreateDevice failed (%d)", result);
++      return;
++   }
++   PFN_vkGetMemoryHostPointerPropertiesEXT get_host_pointer_properties =
++      (PFN_vkGetMemoryHostPointerPropertiesEXT)vk->GetDeviceProcAddr(
++         device, "vkGetMemoryHostPointerPropertiesEXT");
++   PFN_vkDestroyDevice destroy_device =
++      (PFN_vkDestroyDevice)vk->GetDeviceProcAddr(device, "vkDestroyDevice");
++
++   SYSTEM_INFO system_info;
++   GetSystemInfo(&system_info);
++   const DWORD size = system_info.dwAllocationGranularity;
++   HANDLE section =
++      CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, size, NULL);
++   void *mapping =
++      section ? MapViewOfFile(section, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, size) : NULL;
++   uint32_t importable_types = 0;
++   result = VK_ERROR_UNKNOWN;
++   if (mapping && get_host_pointer_properties) {
++      VkMemoryHostPointerPropertiesEXT host_pointer_properties = {
++         .sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT,
++      };
++      result = get_host_pointer_properties(
++         device, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, mapping,
++         &host_pointer_properties);
++      importable_types = host_pointer_properties.memoryTypeBits;
++   }
++   if (mapping)
++      UnmapViewOfFile(mapping);
++   if (section)
++      CloseHandle(section);
++   if (destroy_device)
++      destroy_device(device, NULL);
++   if (result != VK_SUCCESS) {
++      vkr_log("host pointer probe: vkGetMemoryHostPointerPropertiesEXT failed (%d)",
++              result);
++      return;
++   }
++
++   VkPhysicalDeviceMemoryProperties *memory = &physical_dev->memory_properties;
++   const VkMemoryPropertyFlags host_flags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
++                                            VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
++                                            VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
++   /* Vulkan requires a host-visible, host-coherent type. If no such type is
++    * importable, hiding would break every guest, so leave the types alone. */
++   bool importable_coherent_type = false;
++   for (uint32_t i = 0; i < memory->memoryTypeCount; i++) {
++      const VkMemoryPropertyFlags required =
++         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
++      if ((importable_types & (1u << i)) &&
++          (memory->memoryTypes[i].propertyFlags & required) == required)
++         importable_coherent_type = true;
++   }
++   if (!importable_coherent_type) {
++      vkr_log("host pointer probe: no importable host-coherent type (bits 0x%x)",
++              importable_types);
++      return;
++   }
++   for (uint32_t i = 0; i < memory->memoryTypeCount; i++) {
++      VkMemoryPropertyFlags *flags = &memory->memoryTypes[i].propertyFlags;
++      const bool importable = importable_types & (1u << i);
++      vkr_log("memory type %u heap %u flags 0x%x host pointer importable %d", i,
++              memory->memoryTypes[i].heapIndex, *flags, importable);
++      if ((*flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) && !importable &&
++          hide_unimportable) {
++         *flags &= ~host_flags;
++         vkr_log("memory type %u advertised without host visibility", i);
++      }
++   }
++}
++#endif
++
+ static void
+ vkr_physical_device_init_memory_properties(struct vkr_physical_device *physical_dev)
+ {
+@@ -274,6 +381,8 @@ vkr_physical_device_init_memory_properties(struct vkr_physical_device *physical_
+           system_info.dwAllocationGranularity % host.minImportedHostPointerAlignment)
+          physical_dev->host_external_memory_host = false;
+    }
++   if (physical_dev->host_external_memory_host)
++      vkr_physical_device_hide_unimportable_host_visible_types(physical_dev);
+ #endif
+    physical_dev->udmabuf_dev_fd = -1;
+    if (VKR_DEBUG(UDMABUF)) {
+-- 
+2.56.1
+

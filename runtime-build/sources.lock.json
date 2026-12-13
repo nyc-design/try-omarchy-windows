@@ -191,6 +191,18 @@
       {
         "file": "patches/virglrenderer/0009-join-venus-workers-without-the-workers-lock.patch",
         "sha256": "106ff0a56f7f4e4dc498cf364f857f215fd06ac2171b96efbdd621c1db8c2b9b"
+      },
+      {
+        "file": "patches/virglrenderer/0010-send-fd-count-on-failed-resource-replies.patch",
+        "sha256": "d42f35dc1351b80da603c9021d8ac2ff634fa704a7f9fe63dbe6e5676a4d4164"
+      },
+      {
+        "file": "patches/virglrenderer/0011-probe-importable-host-visible-memory-types.patch",
+        "sha256": "cf99b2623885b76c64a8c78074c9116743ba9158b8b7f6c96214903276619f7f"
+      },
+      {
+        "file": "patches/virglrenderer/0012-log-venus-resource-and-host-memory-failures.patch",
+        "sha256": "225d56906cf4315eb3560de82397c127f0099c09475badff6b9fd4229b40b162"
       }
     ]
   }
