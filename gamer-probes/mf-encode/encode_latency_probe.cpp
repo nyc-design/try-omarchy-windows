@@ -9,6 +9,7 @@
 //   GAMER_BITRATE=bits per second (default 40000000)
 //   GAMER_MF_LOW_LATENCY=0 leaves Media Foundation's low-latency mode off (default 1, as in the renderer)
 #define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
 #include <windows.h>
 #include <d3d11_4.h>
 #include <dxgi1_6.h>
