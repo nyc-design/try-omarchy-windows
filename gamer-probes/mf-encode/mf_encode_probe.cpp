@@ -17,6 +17,7 @@
 #include <cstdio>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -216,19 +217,28 @@ static std::vector<int> NalTypes(const BYTE *data, DWORD length) {
     return types;
 }
 
+#include "gl_planes.h"
+
+// Usage: mf_encode_probe.exe [output.h264] [width] [height] [fps] [vp|gl]
+// "vp" makes NV12 with the D3D11 video processor (gate D3); "gl" makes it from GL planes (gate D4.1).
 int main(int argc, char **argv) {
     const char *output_path = argc > 1 ? argv[1] : "mf-probe.h264";
     UINT width = argc > 2 ? (UINT)atoi(argv[2]) : 1280;
     UINT height = argc > 3 ? (UINT)atoi(argv[3]) : 720;
     UINT fps = argc > 4 ? (UINT)atoi(argv[4]) : 60;
-    std::printf("gamer mf_encode_probe %ux%u@%u -> %s\n", width, height, fps, output_path);
+    bool use_gl = argc > 5 && std::strcmp(argv[5], "gl") == 0;
+    std::printf("gamer mf_encode_probe %ux%u@%u source=%s -> %s\n", width, height, fps, use_gl ? "gl" : "vp",
+                output_path);
 
     CHECK("CoInitializeEx", CoInitializeEx(nullptr, COINIT_MULTITHREADED));
     CHECK("MFStartup", MFStartup(MF_VERSION));
 
+    GlPlaneSource gl_source;
+    if (use_gl) gl_source.InitGl();
     DXGI_ADAPTER_DESC1 adapter_desc = {};
-    ComPtr<IDXGIAdapter1> adapter = PickAdapter(&adapter_desc);
-    std::printf("chosen adapter: %s\n", Narrow(adapter_desc.Description).c_str());
+    ComPtr<IDXGIAdapter1> adapter = use_gl ? gl_source.MatchingAdapter(&adapter_desc) : PickAdapter(&adapter_desc);
+    std::printf("chosen adapter: %s luid=%08lx:%08lx\n", Narrow(adapter_desc.Description).c_str(),
+                (unsigned long)adapter_desc.AdapterLuid.HighPart, adapter_desc.AdapterLuid.LowPart);
 
     FrameSource source;
     D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
@@ -239,7 +249,13 @@ int main(int argc, char **argv) {
     ComPtr<ID3D10Multithread> multithread;
     CHECK("QI ID3D10Multithread", source.device.As(&multithread));
     multithread->SetMultithreadProtected(TRUE);
-    source.Init(width, height, fps);
+    if (use_gl) {
+        gl_source.device = source.device;
+        gl_source.context = source.context;
+        gl_source.Init(width, height);
+    } else {
+        source.Init(width, height, fps);
+    }
 
     UINT reset_token = 0;
     ComPtr<IMFDXGIDeviceManager> device_manager;
@@ -358,7 +374,8 @@ int main(int argc, char **argv) {
             if (frames_submitted < kFrameCount) {
                 if (frames_submitted == kForcedIdrFrame)
                     SetCodecValue(codec_api.Get(), CODECAPI_AVEncVideoForceKeyFrame, "ForceKeyFrame", 1);
-                ComPtr<ID3D11Texture2D> texture = source.Render(frames_submitted);
+                ComPtr<ID3D11Texture2D> texture =
+                    use_gl ? gl_source.Render(frames_submitted) : source.Render(frames_submitted);
                 ComPtr<IMFMediaBuffer> buffer;
                 CHECK("MFCreateDXGISurfaceBuffer",
                       MFCreateDXGISurfaceBuffer(__uuidof(ID3D11Texture2D), texture.Get(), 0, FALSE, &buffer));
@@ -430,6 +447,9 @@ int main(int argc, char **argv) {
 
     std::printf("submitted=%d samples=%d bytes=%zu seconds=%.3f fps=%.1f\n", frames_submitted, samples_received,
                 bytes_written, seconds, frames_submitted / seconds);
+    if (use_gl)
+        std::printf("per-frame ms: gl_render_copy_sync=%.3f d3d_plane_draw=%.3f\n",
+                    1000 * gl_source.gl_seconds / frames_submitted, 1000 * gl_source.d3d_seconds / frames_submitted);
     std::printf("idr_samples=");
     for (int index : idr_samples) std::printf("%d ", index);
     std::printf("\n");
