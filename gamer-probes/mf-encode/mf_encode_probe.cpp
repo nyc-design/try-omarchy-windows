@@ -222,6 +222,7 @@ static std::vector<int> NalTypes(const BYTE *data, DWORD length) {
 // Usage: mf_encode_probe.exe [output.h264] [width] [height] [fps] [vp|gl]
 // "vp" makes NV12 with the D3D11 video processor (gate D3); "gl" makes it from GL planes (gate D4.1).
 int main(int argc, char **argv) {
+    setvbuf(stdout, nullptr, _IONBF, 0);
     const char *output_path = argc > 1 ? argv[1] : "mf-probe.h264";
     UINT width = argc > 2 ? (UINT)atoi(argv[2]) : 1280;
     UINT height = argc > 3 ? (UINT)atoi(argv[3]) : 720;

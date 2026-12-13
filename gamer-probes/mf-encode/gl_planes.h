@@ -79,6 +79,7 @@ struct GlPlaneSource {
     double gl_seconds = 0, d3d_seconds = 0;
 
     static bool HasExtension(const char *name) {
+        if (!glGetStringi) return false;
         GLint count = 0;
         glGetIntegerv(GL_NUM_EXTENSIONS, &count);
         for (GLint index = 0; index < count; ++index)
@@ -104,7 +105,9 @@ struct GlPlaneSource {
             std::printf("FAIL stage=wglCreateContext err=%lu\n", GetLastError());
             std::exit(1);
         }
-#define LOAD_GL(ret, name, args) name = (PFN_##name)wglGetProcAddress(#name);
+#define LOAD_GL(ret, name, args)                                    \
+    name = (PFN_##name)wglGetProcAddress(#name);                    \
+    if (!name) std::printf("  missing GL function %s\n", #name);
         GL_FUNCTIONS(LOAD_GL)
 #undef LOAD_GL
         std::printf("GL vendor=%s renderer=%s version=%s\n", (const char *)glGetString(GL_VENDOR),
@@ -116,7 +119,8 @@ struct GlPlaneSource {
         auto get_wgl_extensions = (PFN_wglGetExtensionsStringARB)wglGetProcAddress("wglGetExtensionsStringARB");
         const char *wgl_extensions = get_wgl_extensions ? get_wgl_extensions(device_context) : "";
         std::printf("  WGL_NV_DX_interop2=%d\n", std::strstr(wgl_extensions, "WGL_NV_DX_interop2") != nullptr);
-        if (!HasExtension("GL_EXT_memory_object_win32") || !glImportMemoryWin32HandleEXT || !glCopyImageSubData) {
+        if (!HasExtension("GL_EXT_memory_object_win32") || !glImportMemoryWin32HandleEXT || !glCopyImageSubData ||
+            !glTexStorageMem2DEXT || !glCreateMemoryObjectsEXT || !glTexStorage2D || !glGenFramebuffers) {
             std::printf("FAIL stage=gl_extensions GL_EXT_memory_object_win32 or copy_image missing\n");
             std::exit(1);
         }
