@@ -211,6 +211,10 @@
       {
         "file": "patches/virglrenderer/0014-honour-guest-crop-and-idr-period-in-encoder.patch",
         "sha256": "8b4b44af38db3aabe439e2c41189097c704dac91bbb90c464a7c54bc03d32380"
+      },
+      {
+        "file": "patches/virglrenderer/0015-finish-encodes-beside-the-main-loop.patch",
+        "sha256": "ef3733e9ec99fd9dc7cbcb101b39176af1f32ea7205968bac6c200977f04f07d"
       }
     ]
   }

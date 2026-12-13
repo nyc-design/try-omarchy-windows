@@ -1,0 +1,1006 @@
+From 6733ef7d90d920f8c2b4c11c8b6060722ce7b5ec Mon Sep 17 00:00:00 2001
+From: nyc-design <neil@tapiavala.com>
+Date: Sun, 13 Dec 2026 17:50:03 +0000
+Subject: [PATCH] video: finish Windows encodes beside QEMU's main loop
+
+After OmacVM's virgl-videotoolbox-encode-async.patch. encode_one_frame used to
+busy-wait on QEMU's main loop (which runs all guest GL) for the MFT's output,
+12-17 ms a frame, keeping the main thread ~80% busy and the guest capture at
+~43 fps. Now the frame is copied on the GPU, queued and the call returns.
+Per encoder, gamer_encode_events blocks on MFT events and collects output;
+gamer_encode_feeder hands queued jobs to ProcessInput on NeedInput.
+virgl_video_encode_poll (from vrend_renderer_poll) hands finished frames back
+in order; vrend fences record the newest queued frame and signal only after it
+is back (polled and sync-thread fences). GAMER_ENCODE_DEPTH 1-3 (default 2),
+GAMER_ENCODE_SYNC=1 restores the synchronous path. Timing logged every 300
+frames.
+---
+ src/vrend/virgl_video.h                 |  17 +
+ src/vrend/virgl_video_win32.c           |  39 +-
+ src/vrend/virgl_video_win32_gpu_input.h | 495 ++++++++++++++++++++++++
+ src/vrend/vrend_renderer.c              |  53 ++-
+ src/vrend/vrend_renderer.h              |   1 +
+ src/vrend/vrend_video.c                 | 123 +++++-
+ src/vrend/vrend_video.h                 |  19 +
+ 7 files changed, 723 insertions(+), 24 deletions(-)
+
+diff --git a/src/vrend/virgl_video.h b/src/vrend/virgl_video.h
+index 7101af5..c1a2dcf 100644
+--- a/src/vrend/virgl_video.h
++++ b/src/vrend/virgl_video.h
+@@ -123,8 +123,25 @@ struct virgl_video_callbacks {
+                              unsigned num_coded_bufs,
+                              const void * const *coded_bufs,
+                              const unsigned *coded_sizes);
++
++    /* Gamer, after OmacVM's VideoToolbox encoder: an encoder's output is in,
++     * run virgl_video_encode_poll() soon. Called from any thread. */
++    void (*encode_wake)(void);
+ };
+ 
++/* Gamer, after OmacVM's virgl-videotoolbox-encode-async.patch (Windows
++ * backend only): encoded frames finish after ENCODE_BITSTREAM returns, beside
++ * QEMU's main loop. virgl_video_encode_seq() is the number of the newest
++ * frame; a fence made after it must not signal before
++ * virgl_video_encode_done() returns true for that number.
++ * virgl_video_encode_poll() runs on vrend's thread and gives finished frames
++ * back through encode_completed, oldest first. */
++void virgl_video_encode_poll(void);
++bool virgl_video_encode_busy(void);
++uint64_t virgl_video_encode_seq(void);
++bool virgl_video_encode_done(uint64_t seq);
++bool virgl_video_encode_wait(uint64_t seq, uint32_t timeout_ms);
++
+ int virgl_video_init(int drm_fd,
+                      struct virgl_video_callbacks *cbs,
+                      unsigned int flags);
+diff --git a/src/vrend/virgl_video_win32.c b/src/vrend/virgl_video_win32.c
+index 0f4c749..fa9bb75 100644
+--- a/src/vrend/virgl_video_win32.c
++++ b/src/vrend/virgl_video_win32.c
+@@ -348,6 +348,16 @@ struct virgl_video_codec {
+     ICodecAPI                *codec_api;
+     bool                      encoder_async;
+     unsigned                  encoder_need_input;
++
++    /* Gamer: asynchronous encode (gamer_encode_* in
++     * virgl_video_win32_gpu_input.h). encode_in_flight counts this codec's frames that are queued or inside
++     * the MFT, at most encode_depth. Guarded by g_encode_jobs.lock. */
++    HANDLE                    encode_worker;          /* gamer_encode_feeder */
++    HANDLE                    encode_events_thread;   /* gamer_encode_events */
++    unsigned                  encode_in_flight;
++    unsigned                  encode_depth;
++    bool                      encode_mode_chosen;
++    bool                      encoder_broken;
+ };
+ 
+ /*
+@@ -4566,7 +4576,9 @@ static void encoder_destroy_mft(struct virgl_video_codec *codec)
+          * MF_E_TRANSFORM_NEED_MORE_INPUT before NOTIFY_END_STREAMING — ffmpeg
+          * mfenc.c follows the same sequence. */
+         if (codec->encoder_stream_started) {
+-            if (codec->encoder_async) {
++            if (codec->encode_worker) {
++                /* Frames still queued or inside the MFT fail; no drain. */
++            } else if (codec->encoder_async) {
+                 gamer_drain_async(codec);
+             } else {
+                 IMFTransform_ProcessMessage(codec->encoder_mft,
+@@ -4587,6 +4599,8 @@ static void encoder_destroy_mft(struct virgl_video_codec *codec)
+                 IMFShutdown_Release(shutdown);
+             }
+         }
++        /* Shutdown makes the worker's GetEvent fail, so it can be joined. */
++        gamer_encode_stop(codec);
+         gamer_encoder_release(codec);
+         IMFTransform_Release(codec->encoder_mft);
+         codec->encoder_mft = NULL;
+@@ -4693,7 +4707,9 @@ static int encode_one_frame(struct virgl_video_codec *codec,
+     IMFSample *in_sample = NULL;
+     uint32_t bitrate, fps_num, fps_den, width, height, gop_size;
+     bool kf = false;
++    LARGE_INTEGER frame_start;
+ 
++    QueryPerformanceCounter(&frame_start);
+     if (!codec->encoder_mft)
+         return -ENOSYS;
+ 
+@@ -4744,6 +4760,12 @@ static int encode_one_frame(struct virgl_video_codec *codec,
+      * virgl_video_codec_encode_input_from_gl(). There is no CPU fallback: a
+      * frame without GPU input fails.
+      */
++    if (codec->encoder_async && !codec->encode_mode_chosen &&
++        gamer_encode_start(codec) != 0)
++        return -1;
++    /* The NV12 ring slot written next must not be one the MFT still reads. */
++    if (codec->encode_worker && gamer_encode_wait_capacity(codec) != 0)
++        return -1;
+     codec->encode_input = NULL;
+     if (g_vid.callbacks && g_vid.callbacks->encode_upload_picture) {
+         struct virgl_video_dma_buf upload_dmabuf;
+@@ -4770,10 +4792,15 @@ static int encode_one_frame(struct virgl_video_codec *codec,
+     }
+     if (kf || codec->encoder_frame_count == 0) {
+         IMFSample_SetUINT32(in_sample, &MFSampleExtension_CleanPoint, 1);
+-        if (codec->encoder_frame_count > 0)
++        if (codec->encoder_frame_count > 0 && !codec->encode_worker)
+             gamer_codec_api_set(codec, &gamer_CODECAPI_AVEncVideoForceKeyFrame, 1);
+     }
+ 
++    /* The worker finishes the frame; virgl_video_encode_poll() hands it back. */
++    if (codec->encode_worker)
++        return gamer_encode_queue(codec, in_sample,
++                                  kf && codec->encoder_frame_count > 0, frame_start);
++
+     /* Drop any residue from a prior call. */
+     codec->encoder_coded_size = 0;
+ 
+@@ -4807,8 +4834,9 @@ static int encode_one_frame(struct virgl_video_codec *codec,
+     /* Hand the coded bytes back to vrend_video.c. The callback signature
+      * wants num_coded_bufs + coded_bufs + coded_sizes arrays; we publish a
+      * single buffer (the concatenated AU/NALU stream from this frame). */
+-    if (g_vid.callbacks && g_vid.callbacks->encode_completed &&
+-        codec->encoder_coded_size > 0) {
++    /* Gamer: also without coded data, so vrend's queue of per-frame buffers
++     * stays in step; it then writes a failure into the frame's feedback. */
++    if (g_vid.callbacks && g_vid.callbacks->encode_completed) {
+         struct virgl_video_dma_buf dmabuf;
+         const void *bufs[1]    = { codec->encoder_coded_buf };
+         const unsigned sizes[1] = { codec->encoder_coded_size };
+@@ -4822,7 +4850,8 @@ static int encode_one_frame(struct virgl_video_codec *codec,
+         dmabuf.num_planes = 0;   /* src buffer is opaque to the guest here */
+ 
+         g_vid.callbacks->encode_completed(codec, &dmabuf, NULL,
+-                                          1, bufs, sizes);
++                                          codec->encoder_coded_size ? 1 : 0,
++                                          bufs, sizes);
+     }
+ 
+     return 0;
+diff --git a/src/vrend/virgl_video_win32_gpu_input.h b/src/vrend/virgl_video_win32_gpu_input.h
+index 8738678..0979e1c 100644
+--- a/src/vrend/virgl_video_win32_gpu_input.h
++++ b/src/vrend/virgl_video_win32_gpu_input.h
+@@ -556,6 +556,501 @@ static void gamer_drain_async(struct virgl_video_codec *codec)
+     }
+ }
+ 
++/*
++ * Gamer: asynchronous encode, after OmacVM's
++ * virgl-videotoolbox-encode-async.patch. The synchronous version above kept
++ * QEMU's main loop, which also runs every guest GL command, waiting 12-17 ms
++ * a frame for the MFT. Now encode_one_frame() copies the picture on the GPU,
++ * queues a job and returns. Per encoder, gamer_encode_events blocks on the
++ * MFT's events and collects coded bytes, and gamer_encode_feeder hands queued
++ * jobs to ProcessInput when the MFT asks for input. virgl_video_encode_poll(), on vrend's
++ * thread, hands finished jobs back through encode_completed in submission
++ * order, and vrend holds every fence made after a job until then.
++ */
++#define GAMER_ENCODE_JOBS     16
++#define GAMER_ENCODE_STUCK_MS 1000
++
++enum gamer_job_state { GAMER_JOB_QUEUED, GAMER_JOB_IN_MFT, GAMER_JOB_DONE, GAMER_JOB_FAILED };
++
++struct gamer_encode_job {
++    uint64_t seq;
++    struct virgl_video_codec *codec;   /* NULL once the codec is destroyed */
++    IMFSample *sample;
++    bool force_key_frame;
++    enum gamer_job_state state;
++    LARGE_INTEGER queued_at;           /* then the time ProcessInput took it */
++    uint8_t *coded;                    /* malloc'd; freed after hand-back */
++    unsigned coded_size;
++};
++
++/* Jobs of every encoder, oldest first from head. completed_seq is the seq of
++ * the newest job handed back; every older job is back too. */
++static struct {
++    bool initialized;
++    CRITICAL_SECTION lock;
++    CONDITION_VARIABLE changed;
++    struct gamer_encode_job jobs[GAMER_ENCODE_JOBS];
++    unsigned head, count;
++    uint64_t queued_seq, completed_seq;
++    LARGE_INTEGER frequency;
++    /* Timing for the log line printed every 300 frames. */
++    unsigned stat_frames, stat_high_water;
++    double stat_main_ms, stat_wait_ms, stat_mft_ms, stat_mft_max_ms;
++} g_encode_jobs;
++
++static void gamer_codec_api_set(struct virgl_video_codec *codec,
++                                const GUID *property, ULONG value);
++
++/* Milliseconds from start to now. */
++static double gamer_ms_since(LARGE_INTEGER start)
++{
++    LARGE_INTEGER now;
++    QueryPerformanceCounter(&now);
++    return 1000.0 * (double)(now.QuadPart - start.QuadPart) /
++           (double)g_encode_jobs.frequency.QuadPart;
++}
++
++static void gamer_encode_jobs_init(void)
++{
++    if (g_encode_jobs.initialized)
++        return;
++    InitializeCriticalSection(&g_encode_jobs.lock);
++    InitializeConditionVariable(&g_encode_jobs.changed);
++    QueryPerformanceFrequency(&g_encode_jobs.frequency);
++    g_encode_jobs.initialized = true;
++}
++
++/* The job index places after the oldest. Caller holds the lock. */
++static struct gamer_encode_job *gamer_job_at(unsigned index)
++{
++    return &g_encode_jobs.jobs[(g_encode_jobs.head + index) % GAMER_ENCODE_JOBS];
++}
++
++/* Oldest job of codec in state, or NULL. Caller holds the lock. */
++static struct gamer_encode_job *gamer_oldest_job(struct virgl_video_codec *codec,
++                                                 enum gamer_job_state state)
++{
++    for (unsigned i = 0; i < g_encode_jobs.count; i++) {
++        struct gamer_encode_job *job = gamer_job_at(i);
++        if (job->codec == codec && job->state == state)
++            return job;
++    }
++    return NULL;
++}
++
++/* Marks job done (done true, coded set) or failed, and gives its codec room
++ * for another frame. Caller holds the lock. */
++static void gamer_job_finish_locked(struct gamer_encode_job *job, bool done)
++{
++    if (job->sample) {
++        IMFSample_Release(job->sample);
++        job->sample = NULL;
++    }
++    job->state = done ? GAMER_JOB_DONE : GAMER_JOB_FAILED;
++    if (job->codec && job->codec->encode_in_flight)
++        job->codec->encode_in_flight--;
++    WakeAllConditionVariable(&g_encode_jobs.changed);
++}
++
++/* Fails every unfinished job of codec, for a broken MFT or a codec going
++ * away. Caller holds the lock. */
++static void gamer_fail_codec_jobs_locked(struct virgl_video_codec *codec)
++{
++    for (unsigned i = 0; i < g_encode_jobs.count; i++) {
++        struct gamer_encode_job *job = gamer_job_at(i);
++        if (job->codec == codec &&
++            (job->state == GAMER_JOB_QUEUED || job->state == GAMER_JOB_IN_MFT))
++            gamer_job_finish_locked(job, false);
++    }
++}
++
++/* Marks codec broken and fails its unfinished jobs. Caller holds the lock. */
++static void gamer_break_codec_locked(struct virgl_video_codec *codec)
++{
++    codec->encoder_broken = true;
++    gamer_fail_codec_jobs_locked(codec);
++}
++
++static void gamer_encode_wake(void)
++{
++    if (g_vid.callbacks && g_vid.callbacks->encode_wake)
++        g_vid.callbacks->encode_wake();
++}
++
++/* Collects one METransformHaveOutput into codec's oldest job inside the MFT.
++ * Runs on gamer_encode_events' thread. */
++static void gamer_worker_output(struct virgl_video_codec *codec)
++{
++    HRESULT hr;
++
++    codec->encoder_coded_size = 0;
++    hr = gamer_process_one_output(codec);
++    EnterCriticalSection(&g_encode_jobs.lock);
++    if (FAILED(hr)) {
++        virgl_error("virgl_video_win32: ProcessOutput failed 0x%lx\n",
++                    (unsigned long)hr);
++        gamer_break_codec_locked(codec);
++    } else if (codec->encoder_coded_size) {
++        struct gamer_encode_job *job = gamer_oldest_job(codec, GAMER_JOB_IN_MFT);
++        if (job) {
++            double mft_ms = gamer_ms_since(job->queued_at);
++            g_encode_jobs.stat_mft_ms += mft_ms;
++            if (mft_ms > g_encode_jobs.stat_mft_max_ms)
++                g_encode_jobs.stat_mft_max_ms = mft_ms;
++            /* The bytes go with the job; the next output allocates anew. */
++            job->coded = codec->encoder_coded_buf;
++            job->coded_size = codec->encoder_coded_size;
++            codec->encoder_coded_buf = NULL;
++            codec->encoder_coded_capacity = 0;
++            gamer_job_finish_locked(job, true);
++        }
++        codec->encoder_coded_size = 0;
++    }
++    LeaveCriticalSection(&g_encode_jobs.lock);
++    gamer_encode_wake();
++}
++
++/* Feeds codec's queued jobs to the MFT, oldest first, whenever the MFT has
++ * asked for input (encoder_need_input, counted by gamer_encode_events). */
++static DWORD WINAPI gamer_encode_feeder(void *opaque)
++{
++    struct virgl_video_codec *codec = opaque;
++
++    CoInitializeEx(NULL, COINIT_MULTITHREADED);
++    EnterCriticalSection(&g_encode_jobs.lock);
++    for (;;) {
++        struct gamer_encode_job *job = NULL;
++        IMFSample *sample;
++        bool force_key_frame;
++        uint64_t seq;
++        HRESULT hr;
++
++        while (codec->encode_worker && !codec->encoder_broken &&
++               (!codec->encoder_need_input ||
++                !(job = gamer_oldest_job(codec, GAMER_JOB_QUEUED))))
++            SleepConditionVariableCS(&g_encode_jobs.changed, &g_encode_jobs.lock,
++                                     INFINITE);
++        if (!codec->encode_worker || codec->encoder_broken)
++            break;
++        sample = job->sample;
++        job->sample = NULL;
++        force_key_frame = job->force_key_frame;
++        seq = job->seq;
++        job->state = GAMER_JOB_IN_MFT;
++        QueryPerformanceCounter(&job->queued_at);
++        codec->encoder_need_input--;
++        LeaveCriticalSection(&g_encode_jobs.lock);
++
++        if (force_key_frame)
++            gamer_codec_api_set(codec, &gamer_CODECAPI_AVEncVideoForceKeyFrame, 1);
++        hr = IMFTransform_ProcessInput(codec->encoder_mft, 0, sample, 0);
++        IMFSample_Release(sample);
++
++        EnterCriticalSection(&g_encode_jobs.lock);
++        if (FAILED(hr)) {
++            virgl_error("virgl_video_win32: ProcessInput failed 0x%lx\n",
++                        (unsigned long)hr);
++            if (job->seq == seq && job->state == GAMER_JOB_IN_MFT)
++                gamer_job_finish_locked(job, false);
++        }
++    }
++    LeaveCriticalSection(&g_encode_jobs.lock);
++    CoUninitialize();
++    return 0;
++}
++
++/* Blocks in the MFT's GetEvent: counts input requests for the feeder and
++ * collects output. IMFShutdown_Shutdown() in encoder_destroy_mft() ends it
++ * with MF_E_SHUTDOWN. */
++static DWORD WINAPI gamer_encode_events(void *opaque)
++{
++    struct virgl_video_codec *codec = opaque;
++
++    CoInitializeEx(NULL, COINIT_MULTITHREADED);
++    for (;;) {
++        IMFMediaEvent *event = NULL;
++        MediaEventType type = MEUnknown;
++        HRESULT status = S_OK;
++
++        if (FAILED(IMFMediaEventGenerator_GetEvent(codec->encoder_events, 0, &event)))
++            break;
++        IMFMediaEvent_GetType(event, &type);
++        IMFMediaEvent_GetStatus(event, &status);
++        IMFMediaEvent_Release(event);
++
++        if (FAILED(status) || type == MEError) {
++            virgl_error("virgl_video_win32: encoder event %lu failed 0x%lx\n",
++                        (unsigned long)type, (unsigned long)status);
++            EnterCriticalSection(&g_encode_jobs.lock);
++            gamer_break_codec_locked(codec);
++            LeaveCriticalSection(&g_encode_jobs.lock);
++            gamer_encode_wake();
++        } else if (type == METransformNeedInput) {
++            EnterCriticalSection(&g_encode_jobs.lock);
++            codec->encoder_need_input++;
++            WakeAllConditionVariable(&g_encode_jobs.changed);
++            LeaveCriticalSection(&g_encode_jobs.lock);
++        } else if (type == METransformHaveOutput) {
++            gamer_worker_output(codec);
++        }
++    }
++    CoUninitialize();
++    return 0;
++}
++
++/* Chooses, once per encoder and after streaming began, between the encode
++ * threads and the synchronous path (GAMER_ENCODE_SYNC=1, or an MFT without
++ * IMFShutdown, which the blocking GetEvent needs to end). GAMER_ENCODE_DEPTH
++ * (1-3, default 2) bounds the frames in flight: the NV12 ring has 4 slots, and
++ * the slot written next must not be one the MFT still reads. Returns 0 or -1. */
++static int gamer_encode_start(struct virgl_video_codec *codec)
++{
++    IMFShutdown *shutdown = NULL;
++    const char *depth = getenv("GAMER_ENCODE_DEPTH");
++
++    codec->encode_mode_chosen = true;
++    if (getenv("GAMER_ENCODE_SYNC"))
++        return 0;
++    if (FAILED(IMFTransform_QueryInterface(codec->encoder_mft, &IID_IMFShutdown,
++                                           (void **)&shutdown))) {
++        virgl_warn("virgl_video_win32: MFT has no IMFShutdown; encoding "
++                   "synchronously\n");
++        return 0;
++    }
++    IMFShutdown_Release(shutdown);
++    gamer_encode_jobs_init();
++    codec->encode_depth = depth ? (unsigned)atoi(depth) : 2;
++    if (codec->encode_depth < 1 || codec->encode_depth > 3)
++        codec->encode_depth = 2;
++    codec->encode_in_flight = 0;
++    codec->encoder_broken = false;
++    codec->encoder_need_input = 0;
++    /* Both handles are set under the lock before either thread runs. */
++    EnterCriticalSection(&g_encode_jobs.lock);
++    codec->encode_worker = CreateThread(NULL, 0, gamer_encode_feeder, codec,
++                                        CREATE_SUSPENDED, NULL);
++    codec->encode_events_thread = CreateThread(NULL, 0, gamer_encode_events, codec,
++                                               CREATE_SUSPENDED, NULL);
++    LeaveCriticalSection(&g_encode_jobs.lock);
++    if (!codec->encode_worker || !codec->encode_events_thread) {
++        virgl_error("virgl_video_win32: encode threads not started (%lu)\n",
++                    GetLastError());
++        return -1;
++    }
++    ResumeThread(codec->encode_worker);
++    ResumeThread(codec->encode_events_thread);
++    virgl_info("virgl_video_win32: asynchronous encode, depth %u\n",
++               codec->encode_depth);
++    return 0;
++}
++
++/* Waits on vrend's thread until codec has room for one more frame. This is
++ * the only wait left there, and only when the guest outruns the encoder.
++ * Returns 0, or -1 when the encoder is broken or stuck. */
++static int gamer_encode_wait_capacity(struct virgl_video_codec *codec)
++{
++    LARGE_INTEGER start;
++    int result = 0;
++
++    QueryPerformanceCounter(&start);
++    EnterCriticalSection(&g_encode_jobs.lock);
++    while (!codec->encoder_broken &&
++           (codec->encode_in_flight >= codec->encode_depth ||
++            g_encode_jobs.count == GAMER_ENCODE_JOBS)) {
++        if (!SleepConditionVariableCS(&g_encode_jobs.changed, &g_encode_jobs.lock,
++                                      GAMER_ENCODE_STUCK_MS)) {
++            virgl_error("virgl_video_win32: no room in the encoder for %u ms; "
++                        "failing its frames\n", GAMER_ENCODE_STUCK_MS);
++            gamer_break_codec_locked(codec);
++        }
++    }
++    if (codec->encoder_broken)
++        result = -1;
++    g_encode_jobs.stat_wait_ms += gamer_ms_since(start);
++    LeaveCriticalSection(&g_encode_jobs.lock);
++    return result;
++}
++
++/* Queues sample (taking over its reference) as codec's next job and returns
++ * 0, or releases it and returns -1. frame_start is when vrend's thread began
++ * this frame, for the timing log. Runs on vrend's thread. */
++static int gamer_encode_queue(struct virgl_video_codec *codec, IMFSample *sample,
++                              bool force_key_frame, LARGE_INTEGER frame_start)
++{
++    struct gamer_encode_job *job;
++
++    EnterCriticalSection(&g_encode_jobs.lock);
++    if (codec->encoder_broken || g_encode_jobs.count == GAMER_ENCODE_JOBS) {
++        LeaveCriticalSection(&g_encode_jobs.lock);
++        IMFSample_Release(sample);
++        return -1;
++    }
++    job = gamer_job_at(g_encode_jobs.count++);
++    memset(job, 0, sizeof(*job));
++    job->seq = ++g_encode_jobs.queued_seq;
++    job->codec = codec;
++    job->sample = sample;
++    job->force_key_frame = force_key_frame;
++    job->state = GAMER_JOB_QUEUED;
++    QueryPerformanceCounter(&job->queued_at);
++    codec->encode_in_flight++;
++    codec->encoder_frame_count++;
++    if (codec->encode_in_flight > g_encode_jobs.stat_high_water)
++        g_encode_jobs.stat_high_water = codec->encode_in_flight;
++    g_encode_jobs.stat_main_ms += gamer_ms_since(frame_start);
++    WakeAllConditionVariable(&g_encode_jobs.changed);
++    LeaveCriticalSection(&g_encode_jobs.lock);
++    return 0;
++}
++
++/* Stops codec's worker and fails its unfinished jobs. Its jobs stay queued
++ * without a codec, so their sequence numbers still complete in order. */
++static void gamer_encode_stop(struct virgl_video_codec *codec)
++{
++    HANDLE threads[2] = { codec->encode_worker, codec->encode_events_thread };
++
++    codec->encode_mode_chosen = false;
++    if (!g_encode_jobs.initialized)
++        return;
++    EnterCriticalSection(&g_encode_jobs.lock);
++    codec->encode_worker = NULL;
++    codec->encode_events_thread = NULL;
++    gamer_fail_codec_jobs_locked(codec);
++    WakeAllConditionVariable(&g_encode_jobs.changed);
++    LeaveCriticalSection(&g_encode_jobs.lock);
++    for (unsigned i = 0; i < 2; i++) {
++        if (!threads[i])
++            continue;
++        /* The MFT was shut down first, which ends the events thread's wait. */
++        if (WaitForSingleObject(threads[i], 2000) != WAIT_OBJECT_0)
++            virgl_warn("virgl_video_win32: encode thread did not stop\n");
++        CloseHandle(threads[i]);
++    }
++    EnterCriticalSection(&g_encode_jobs.lock);
++    for (unsigned i = 0; i < g_encode_jobs.count; i++) {
++        struct gamer_encode_job *job = gamer_job_at(i);
++        if (job->codec == codec)
++            job->codec = NULL;
++    }
++    LeaveCriticalSection(&g_encode_jobs.lock);
++}
++
++bool virgl_video_encode_busy(void)
++{
++    bool busy;
++
++    if (!g_encode_jobs.initialized)
++        return false;
++    EnterCriticalSection(&g_encode_jobs.lock);
++    busy = g_encode_jobs.count != 0;
++    LeaveCriticalSection(&g_encode_jobs.lock);
++    return busy;
++}
++
++uint64_t virgl_video_encode_seq(void)
++{
++    uint64_t seq;
++
++    if (!g_encode_jobs.initialized)
++        return 0;
++    EnterCriticalSection(&g_encode_jobs.lock);
++    seq = g_encode_jobs.queued_seq;
++    LeaveCriticalSection(&g_encode_jobs.lock);
++    return seq;
++}
++
++bool virgl_video_encode_done(uint64_t seq)
++{
++    bool done;
++
++    if (!g_encode_jobs.initialized)
++        return true;
++    EnterCriticalSection(&g_encode_jobs.lock);
++    done = g_encode_jobs.completed_seq >= seq;
++    LeaveCriticalSection(&g_encode_jobs.lock);
++    return done;
++}
++
++/* Waits (vrend's sync thread) at most timeout_ms until job seq was handed
++ * back. Returns whether it was. */
++bool virgl_video_encode_wait(uint64_t seq, uint32_t timeout_ms)
++{
++    ULONGLONG deadline = GetTickCount64() + timeout_ms;
++    bool done;
++
++    if (!g_encode_jobs.initialized)
++        return true;
++    EnterCriticalSection(&g_encode_jobs.lock);
++    while (g_encode_jobs.completed_seq < seq) {
++        ULONGLONG now = GetTickCount64();
++        if (now >= deadline)
++            break;
++        SleepConditionVariableCS(&g_encode_jobs.changed, &g_encode_jobs.lock,
++                                 (DWORD)(deadline - now));
++    }
++    done = g_encode_jobs.completed_seq >= seq;
++    LeaveCriticalSection(&g_encode_jobs.lock);
++    return done;
++}
++
++/* Hands finished jobs back in submission order (vrend's thread, context 0
++ * current). A failed job gets encode_completed with no coded data, so vrend
++ * writes a failure into its feedback. A job not back after
++ * GAMER_ENCODE_STUCK_MS breaks its encoder, so fences never wait forever. */
++void virgl_video_encode_poll(void)
++{
++    if (!g_encode_jobs.initialized)
++        return;
++    EnterCriticalSection(&g_encode_jobs.lock);
++    while (g_encode_jobs.count) {
++        struct gamer_encode_job *job = gamer_job_at(0);
++        struct gamer_encode_job taken;
++
++        if (job->state == GAMER_JOB_QUEUED || job->state == GAMER_JOB_IN_MFT) {
++            if (job->codec && gamer_ms_since(job->queued_at) > GAMER_ENCODE_STUCK_MS) {
++                virgl_error("virgl_video_win32: frame %llu not back after %u ms; "
++                            "failing its encoder's frames\n",
++                            (unsigned long long)job->seq, GAMER_ENCODE_STUCK_MS);
++                gamer_break_codec_locked(job->codec);
++                continue;
++            }
++            break;
++        }
++        taken = *job;
++        memset(job, 0, sizeof(*job));
++        g_encode_jobs.head = (g_encode_jobs.head + 1) % GAMER_ENCODE_JOBS;
++        g_encode_jobs.count--;
++        LeaveCriticalSection(&g_encode_jobs.lock);
++
++        if (taken.codec && g_vid.callbacks && g_vid.callbacks->encode_completed) {
++            const void *bufs[1] = { taken.coded };
++            const unsigned sizes[1] = { taken.coded_size };
++            struct virgl_video_dma_buf dmabuf;
++
++            memset(&dmabuf, 0, sizeof(dmabuf));
++            g_vid.callbacks->encode_completed(taken.codec, &dmabuf, NULL,
++                    taken.state == GAMER_JOB_DONE ? 1 : 0, bufs, sizes);
++        }
++        free(taken.coded);
++
++        EnterCriticalSection(&g_encode_jobs.lock);
++        g_encode_jobs.completed_seq = taken.seq;
++        if (++g_encode_jobs.stat_frames == 300) {
++            virgl_info("virgl_video_win32: async encode, 300 frames: vrend thread "
++                       "%.2f ms/frame (waiting for room %.2f), MFT mean %.2f ms, "
++                       "max %.2f, most in flight %u\n",
++                       g_encode_jobs.stat_main_ms / 300, g_encode_jobs.stat_wait_ms / 300,
++                       g_encode_jobs.stat_mft_ms / 300, g_encode_jobs.stat_mft_max_ms,
++                       g_encode_jobs.stat_high_water);
++            g_encode_jobs.stat_frames = g_encode_jobs.stat_high_water = 0;
++            g_encode_jobs.stat_main_ms = g_encode_jobs.stat_wait_ms = 0;
++            g_encode_jobs.stat_mft_ms = g_encode_jobs.stat_mft_max_ms = 0;
++        }
++        WakeAllConditionVariable(&g_encode_jobs.changed);
++    }
++    LeaveCriticalSection(&g_encode_jobs.lock);
++}
++
+ static void gamer_codec_api_set(struct virgl_video_codec *codec,
+                                 const GUID *property, ULONG value)
+ {
+diff --git a/src/vrend/vrend_renderer.c b/src/vrend/vrend_renderer.c
+index 54f3f12..2d73d2f 100644
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -109,6 +109,10 @@ struct vrend_fence {
+    struct vrend_context *ctx;
+    uint32_t flags;
+    uint64_t fence_id;
++   /* Gamer, after OmacVM: the newest encoded frame queued before this fence;
++    * the fence signals only once that frame's result is in the guest's
++    * buffers (0: none). */
++   uint64_t video_seq;
+ 
+    union {
+       GLsync glsyncobj;
+@@ -7491,7 +7495,48 @@ static bool do_wait(struct vrend_fence *fence, bool can_block)
+ 
+ static void vrend_renderer_check_queries(void);
+ 
++#if defined(ENABLE_VIDEO) && VREND_VIDEO_ASYNC_ENCODE
++/* Gamer, after OmacVM: the Windows encoder finishes frames beside QEMU's
++ * main loop. A fence made after a frame was queued waits for its result. */
++static bool fence_video_ready(const struct vrend_fence *fence)
++{
++   return !fence->video_seq || vrend_video_encode_done(fence->video_seq);
++}
++
++/* Sync thread: hold the fence until its encoded frames are handed back
++ * (vrend_renderer_poll does that on the main thread, woken here). */
++static void fence_wait_video(const struct vrend_fence *fence)
++{
++   static unsigned late;
++
++   if (fence_video_ready(fence))
++      return;
++   if (vrend_state.eventfd >= 0 && write_eventfd(vrend_state.eventfd, 1))
++      perror("failed to write to eventfd\n");
++   if (!vrend_video_encode_wait(fence->video_seq, 2000) && late++ < 5)
++      virgl_warn("video: encoded frame not back after 2 s; fence %" PRIu64
++                 " signalled anyway\n", fence->fence_id);
++}
++#else
++static bool fence_video_ready(UNUSED const struct vrend_fence *fence) { return true; }
++static void fence_wait_video(UNUSED const struct vrend_fence *fence) { }
++#endif
++
++/* Gamer: an encoded frame is out of the encoder (any thread). With polled
++ * fences there is no eventfd, and QEMU polls every millisecond while fences
++ * are pending. */
++void vrend_renderer_video_wake(void)
++{
++   int fd = vrend_state.eventfd;
++
++   if (fd >= 0 && write_eventfd(fd, 1))
++      perror("failed to write to eventfd\n");
++}
++
+ void vrend_renderer_poll(void) {
++#if defined(ENABLE_VIDEO) && VREND_VIDEO_ASYNC_ENCODE
++   vrend_video_poll();
++#endif
+    if (vrend_state.use_async_fence_cb) {
+       flush_eventfd(vrend_state.eventfd);
+       mtx_lock(&vrend_state.poll_mutex);
+@@ -7514,6 +7559,7 @@ static void wait_sync(struct vrend_fence *fence)
+ 
+    bool signal_poll = atomic_load(&vrend_state.has_waiting_queries);
+    do_wait(fence, /* can_block */ true);
++   fence_wait_video(fence);
+ 
+    mtx_lock(&vrend_state.fence_mutex);
+    if (vrend_state.use_async_fence_cb) {
+@@ -11668,6 +11714,11 @@ int vrend_renderer_create_fence(struct vrend_context *ctx,
+    fence->ctx = ctx;
+    fence->flags = flags;
+    fence->fence_id = fence_id;
++#if defined(ENABLE_VIDEO) && VREND_VIDEO_ASYNC_ENCODE
++   fence->video_seq = vrend_video_encode_seq();
++#else
++   fence->video_seq = 0;
++#endif
+ 
+ #ifdef HAVE_EPOXY_EGL_H
+    if (vrend_state.use_egl_fence) {
+@@ -11760,7 +11811,7 @@ void vrend_renderer_check_fences(void)
+       vrend_renderer_force_ctx_0();
+ 
+       list_for_each_entry_safe(struct vrend_fence, fence, &vrend_state.fence_list, fences) {
+-         if (do_wait(fence, /* can_block */ false)) {
++         if (fence_video_ready(fence) && do_wait(fence, /* can_block */ false)) {
+             list_del(&fence->fences);
+             list_addtail(&fence->fences, &retired_fences);
+          } else {
+diff --git a/src/vrend/vrend_renderer.h b/src/vrend/vrend_renderer.h
+index 7955aef..c4ef586 100644
+--- a/src/vrend/vrend_renderer.h
++++ b/src/vrend/vrend_renderer.h
+@@ -464,6 +464,7 @@ int vrend_renderer_create_fence(struct vrend_context *ctx,
+                                 uint64_t fence_id);
+ 
+ void vrend_renderer_check_fences(void);
++void vrend_renderer_video_wake(void);
+ 
+ int vrend_renderer_create_ctx0_fence(uint32_t fence_id);
+ int vrend_renderer_export_ctx0_fence(uint32_t fence_id, int* out_fd);
+diff --git a/src/vrend/vrend_video.c b/src/vrend/vrend_video.c
+index c62b6c5..b18fbf7 100644
+--- a/src/vrend/vrend_video.c
++++ b/src/vrend/vrend_video.c
+@@ -94,6 +94,10 @@
+ 
+ struct vrend_context;
+ 
++/* Gamer, after OmacVM: the most encoded frames a codec can have out at once
++ * (virgl_video_win32.c keeps at most 3 in flight). */
++#define VREND_VIDEO_ENC_JOBS 8
++
+ struct vrend_video_context {
+     struct vrend_context *ctx;
+     struct list_head codecs;
+@@ -103,8 +107,14 @@ struct vrend_video_context {
+ struct vrend_video_codec {
+     struct virgl_video_codec *codec;
+     uint32_t handle;
+-    struct vrend_resource *feed_res;    /* encoding feedback */
+-    struct vrend_resource *dest_res;    /* encoding coded buffer */
++    /* Encoding: the feedback and coded-data buffers of each frame the backend
++     * has not given back yet, oldest first. Its frames finish after
++     * ENCODE_BITSTREAM returns, in order (after OmacVM's encode-async patch). */
++    struct {
++        struct vrend_resource *feed_res;
++        struct vrend_resource *dest_res;
++    } enc_jobs[VREND_VIDEO_ENC_JOBS];
++    unsigned enc_head, enc_count;
+     struct vrend_video_context *ctx;
+     struct list_head head;
+ };
+@@ -630,22 +640,37 @@ static void vrend_video_encode_completed(
+     void *buf;
+     unsigned i, size, data_size;
+     struct virgl_video_encode_feedback feedback;
+-    struct vrend_video_codec *cdc = vrend_video_codec(codec);
++    struct vrend_video_codec *vcdc = vrend_video_codec(codec);
++    struct {
++        struct vrend_resource *dest_res, *feed_res;
++    } job, *cdc = &job;
+ 
+     (void)src_buf;
+     (void)ref_buf;
+ 
+-    if (!cdc->dest_res || !cdc->feed_res)
++    /* This result is for the oldest frame still out. */
++    if (!vcdc || !vcdc->enc_count)
+         return;
++    job.dest_res = vcdc->enc_jobs[vcdc->enc_head].dest_res;
++    job.feed_res = vcdc->enc_jobs[vcdc->enc_head].feed_res;
++    vcdc->enc_jobs[vcdc->enc_head].dest_res = NULL;
++    vcdc->enc_jobs[vcdc->enc_head].feed_res = NULL;
++    vcdc->enc_head = (vcdc->enc_head + 1) % VREND_VIDEO_ENC_JOBS;
++    vcdc->enc_count--;
+ 
+     memset(&feedback, 0, sizeof(feedback));
+ 
+-    /* sync coded data to guest */
+-    if (has_bit(cdc->dest_res->storage_bits, VREND_STORAGE_GL_BUFFER)) {
+-        glBindBufferARB(cdc->dest_res->target, cdc->dest_res->gl_id);
+-        buf = glMapBufferRange(cdc->dest_res->target, 0,
++    /* sync coded data to guest; GL_COPY_WRITE_BUFFER leaves the vertex and
++     * index state of whatever context is current alone (this also runs from
++     * vrend_video_poll, in context 0) */
++    if (!num_coded_bufs) {
++        feedback.stat = VIRGL_VIDEO_ENCODE_STAT_FAILURE;
++        feedback.coded_size = 0;
++    } else if (has_bit(cdc->dest_res->storage_bits, VREND_STORAGE_GL_BUFFER)) {
++        glBindBufferARB(GL_COPY_WRITE_BUFFER, cdc->dest_res->gl_id);
++        buf = glMapBufferRange(GL_COPY_WRITE_BUFFER, 0,
+                                cdc->dest_res->base.width0, GL_MAP_WRITE_BIT);
+-        for (i = 0, data_size = 0; i < num_coded_bufs &&
++        for (i = 0, data_size = 0; buf && i < num_coded_bufs &&
+                     data_size < cdc->dest_res->base.width0; i++) {
+             size = MIN2(cdc->dest_res->base.width0 - data_size, coded_sizes[i]);
+             memcpy((uint8_t *)buf + data_size, coded_bufs[i], size);
+@@ -653,10 +678,12 @@ static void vrend_video_encode_completed(
+                                  data_size, coded_bufs[i], size);
+             data_size += size;
+         }
+-        glUnmapBuffer(cdc->dest_res->target);
+-        glBindBufferARB(cdc->dest_res->target, 0);
+-        feedback.stat = VIRGL_VIDEO_ENCODE_STAT_SUCCESS;
+-        feedback.coded_size = data_size;
++        if (buf)
++            glUnmapBuffer(GL_COPY_WRITE_BUFFER);
++        glBindBufferARB(GL_COPY_WRITE_BUFFER, 0);
++        feedback.stat = buf ? VIRGL_VIDEO_ENCODE_STAT_SUCCESS
++                            : VIRGL_VIDEO_ENCODE_STAT_FAILURE;
++        feedback.coded_size = buf ? data_size : 0;
+     } else {
+         virgl_warn("unexcepted coded res type\n");
+         feedback.stat = VIRGL_VIDEO_ENCODE_STAT_FAILURE;
+@@ -668,16 +695,47 @@ static void vrend_video_encode_completed(
+                          0, (char *)(&feedback),
+                          MIN2(cdc->feed_res->base.width0, sizeof(feedback)));
+ 
+-    cdc->dest_res = NULL;
+-    cdc->feed_res = NULL;
++    vrend_resource_reference(&cdc->dest_res, NULL);
++    vrend_resource_reference(&cdc->feed_res, NULL);
+ }
+ 
+ static struct virgl_video_callbacks video_callbacks = {
+     .decode_completed           = vrend_video_decode_completed,
+     .encode_upload_picture      = vrend_video_enocde_upload_picture,
+     .encode_completed           = vrend_video_encode_completed,
++#if VREND_VIDEO_ASYNC_ENCODE
++    .encode_wake                = vrend_renderer_video_wake,
++#endif
+ };
+ 
++#if VREND_VIDEO_ASYNC_ENCODE
++/* Encoded frames finish after ENCODE_BITSTREAM (virgl_video_win32.c): these
++ * hold the guest's fences behind them and move them on. */
++void vrend_video_poll(void)
++{
++    if (!virgl_video_encode_busy())
++        return;
++    /* QEMU's own GL work may have changed the current context. */
++    vrend_renderer_force_ctx_0();
++    virgl_video_encode_poll();
++}
++
++uint64_t vrend_video_encode_seq(void)
++{
++    return virgl_video_encode_seq();
++}
++
++bool vrend_video_encode_done(uint64_t seq)
++{
++    return virgl_video_encode_done(seq);
++}
++
++bool vrend_video_encode_wait(uint64_t seq, uint32_t timeout_ms)
++{
++    return virgl_video_encode_wait(seq, timeout_ms);
++}
++#endif
++
+ int vrend_video_init(int drm_fd)
+ {
+ #ifndef _WIN32
+@@ -764,6 +822,10 @@ static void destroy_video_codec(struct vrend_video_codec *cdc)
+     if (cdc) {
+         list_del(&cdc->head);
+         virgl_video_destroy_codec(cdc->codec);
++        for (unsigned i = 0; i < VREND_VIDEO_ENC_JOBS; i++) {
++            vrend_resource_reference(&cdc->enc_jobs[i].dest_res, NULL);
++            vrend_resource_reference(&cdc->enc_jobs[i].feed_res, NULL);
++        }
+         free(cdc);
+     }
+ }
+@@ -1182,10 +1244,35 @@ int vrend_video_encode_bitstream(struct vrend_video_context *ctx,
+         return -1;
+     }
+ 
+-    cdc->feed_res = feed_res;
+-    cdc->dest_res = dest_res;
++    if (cdc->enc_count == VREND_VIDEO_ENC_JOBS) {
++        virgl_error("%s: %u encoded frames already out\n", __func__,
++                    VREND_VIDEO_ENC_JOBS);
++        return -1;
++    }
++    {
++        unsigned i = (cdc->enc_head + cdc->enc_count) % VREND_VIDEO_ENC_JOBS;
++        vrend_resource_reference(&cdc->enc_jobs[i].feed_res, feed_res);
++        vrend_resource_reference(&cdc->enc_jobs[i].dest_res, dest_res);
++        cdc->enc_count++;
++    }
++
++    if (virgl_video_encode_bitstream(cdc->codec, src->buffer, &desc) != 0) {
++        /* The backend never reports this frame: drop its buffers and tell
++         * the guest it failed. */
++        struct virgl_video_encode_feedback feedback;
++        unsigned i = (cdc->enc_head + cdc->enc_count - 1) % VREND_VIDEO_ENC_JOBS;
+ 
+-    return virgl_video_encode_bitstream(cdc->codec, src->buffer, &desc);
++        memset(&feedback, 0, sizeof(feedback));
++        feedback.stat = VIRGL_VIDEO_ENCODE_STAT_FAILURE;
++        vrend_write_to_iovec(feed_res->iov, feed_res->num_iovs, 0,
++                             (char *)&feedback,
++                             MIN2(feed_res->base.width0, sizeof(feedback)));
++        vrend_resource_reference(&cdc->enc_jobs[i].feed_res, NULL);
++        vrend_resource_reference(&cdc->enc_jobs[i].dest_res, NULL);
++        cdc->enc_count--;
++        return -1;
++    }
++    return 0;
+ }
+ 
+ int vrend_video_end_frame(struct vrend_video_context *ctx,
+diff --git a/src/vrend/vrend_video.h b/src/vrend/vrend_video.h
+index 7b61db1..f4b2de3 100644
+--- a/src/vrend/vrend_video.h
++++ b/src/vrend/vrend_video.h
+@@ -35,10 +35,20 @@
+ #ifndef VREND_VIDEO_H
+ #define VREND_VIDEO_H
+ 
++#include <stdbool.h>
++#include <stdint.h>
+ #include <virgl_hw.h>
+ 
+ #define VREND_VIDEO_BUFFER_PLANE_NUM  3
+ 
++/* Gamer: the Windows encoder finishes frames after ENCODE_BITSTREAM, as
++ * OmacVM's VideoToolbox encoder does (see vrend_video.c). */
++#ifdef _WIN32
++#  define VREND_VIDEO_ASYNC_ENCODE 1
++#else
++#  define VREND_VIDEO_ASYNC_ENCODE 0
++#endif
++
+ struct vrend_video_context;
+ 
+ int vrend_video_init(int drm_fd);
+@@ -92,4 +102,13 @@ int vrend_video_end_frame(struct vrend_video_context *ctx,
+                           uint32_t cdc_handle,
+                           uint32_t tgt_handle);
+ 
++#if VREND_VIDEO_ASYNC_ENCODE
++/* A fence made when vrend_video_encode_seq() returned seq must not signal
++ * before vrend_video_encode_done(seq); vrend_video_poll() moves frames on. */
++void vrend_video_poll(void);
++uint64_t vrend_video_encode_seq(void);
++bool vrend_video_encode_done(uint64_t seq);
++bool vrend_video_encode_wait(uint64_t seq, uint32_t timeout_ms);
++#endif
++
+ #endif /* VREND_VIDEO_H */
+-- 
+2.56.1
+
