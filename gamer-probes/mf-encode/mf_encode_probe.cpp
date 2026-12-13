@@ -11,6 +11,7 @@
 #include <mftransform.h>
 #include <codecapi.h>
 #include <strmif.h>
+#include <dbghelp.h>
 #include <wrl/client.h>
 
 #include <chrono>
@@ -218,17 +219,32 @@ static std::vector<int> NalTypes(const BYTE *data, DWORD length) {
     return types;
 }
 
-// Prints the module and offset of an unhandled crash, so a fault inside a driver DLL is named.
+// Writes probe-crash.dmp on the first access violation in any thread, because AMD's GL driver
+// replaces the unhandled-exception filter. The search continues so the process still dies.
 static LONG WINAPI ReportCrash(EXCEPTION_POINTERS *info) {
+    static volatile LONG already_written = 0;
+    if (info->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION ||
+        InterlockedExchange(&already_written, 1))
+        return EXCEPTION_CONTINUE_SEARCH;
     void *address = info->ExceptionRecord->ExceptionAddress;
     HMODULE module = nullptr;
+    char line[MAX_PATH + 96] = {};
     char module_name[MAX_PATH] = "?";
     if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                            (LPCSTR)address, &module))
         GetModuleFileNameA(module, module_name, MAX_PATH);
-    std::printf("CRASH code=0x%08lx at %s+0x%llx\n", info->ExceptionRecord->ExceptionCode, module_name,
-                (unsigned long long)((char *)address - (char *)module));
-    return EXCEPTION_EXECUTE_HANDLER;
+    int length = wsprintfA(line, "CRASH thread=%lu at %s+0x%lx\r\n", GetCurrentThreadId(), module_name,
+                           (unsigned long)((char *)address - (char *)module));
+    DWORD written = 0;
+    WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), line, length, &written, nullptr);
+    HANDLE dump_file = CreateFileA("probe-crash.dmp", GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
+    if (dump_file != INVALID_HANDLE_VALUE) {
+        MINIDUMP_EXCEPTION_INFORMATION exception_info = {GetCurrentThreadId(), info, FALSE};
+        MiniDumpWriteDump(GetCurrentProcess(), GetCurrentProcessId(), dump_file, MiniDumpNormal, &exception_info,
+                          nullptr, nullptr);
+        CloseHandle(dump_file);
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
 }
 
 #include "gl_planes.h"
@@ -237,7 +253,7 @@ static LONG WINAPI ReportCrash(EXCEPTION_POINTERS *info) {
 // "vp" makes NV12 with the D3D11 video processor (gate D3); "gl" makes it from GL planes (gate D4.1).
 int main(int argc, char **argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
-    SetUnhandledExceptionFilter(ReportCrash);
+    AddVectoredExceptionHandler(1, ReportCrash);
     const char *output_path = argc > 1 ? argv[1] : "mf-probe.h264";
     UINT width = argc > 2 ? (UINT)atoi(argv[2]) : 1280;
     UINT height = argc > 3 ? (UINT)atoi(argv[3]) : 720;
