@@ -1,0 +1,41 @@
+name: Gamer punktfunk-probe
+
+# Builds Punktfunk's headless reference client, unmodified, at the commit the Gamer guests run, for
+# the Windows test PC. It receives a punktfunk/2 stream through QEMU's port forwards and reports
+# frame counts and latency.
+on:
+  push:
+    branches: ['gamer/*-probe']
+    paths: ['.github/workflows/gamer-pf-probe.yml']
+
+permissions:
+  contents: write
+
+env:
+  PUNKTFUNK_COMMIT: 348fb2901
+
+jobs:
+  build:
+    runs-on: windows-2025
+    steps:
+      - name: Fetch Punktfunk
+        shell: pwsh
+        run: |
+          git clone -q https://github.com/punktfunk/punktfunk pf
+          git -C pf checkout -q $env:PUNKTFUNK_COMMIT
+          git -C pf log -1 --format='%h %cd'
+      - name: Build tools
+        shell: pwsh
+        run: choco install -y --no-progress nasm
+      - name: Build punktfunk-probe
+        shell: pwsh
+        working-directory: pf
+        run: |
+          $env:PATH = "C:\Program Files\NASM;$env:PATH"
+          cargo build --release --locked -p punktfunk-probe
+      - name: Publish prerelease
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "gamer-pf-probe-${{ github.run_number }}" pf/target/release/punktfunk-probe.exe --repo "${{ github.repository }}" --prerelease --target "${{ github.sha }}" --title "gamer-pf-probe-${{ github.run_number }}" --notes "punktfunk-probe at $env:PUNKTFUNK_COMMIT, unmodified"
