@@ -21,9 +21,16 @@ jobs:
         run: |
           cd gamer-probes\mf-encode
           cl /nologo /EHsc /O2 /std:c++17 /W3 mf_encode_probe.cpp /link d3d11.lib dxgi.lib d3dcompiler.lib opengl32.lib user32.lib gdi32.lib dbghelp.lib mfplat.lib mfuuid.lib mf.lib ole32.lib oleaut32.lib strmiids.lib
+      - name: Build encode_latency_probe (AMF headers v1.5.3)
+        shell: cmd
+        run: |
+          git clone --depth 1 --branch v1.5.3 --filter=blob:none --sparse https://github.com/GPUOpen-LibrariesAndSDKs/AMF.git amf-sdk
+          cd amf-sdk && git sparse-checkout set amf/public/include && cd ..
+          cd gamer-probes\mf-encode
+          cl /nologo /EHsc /O2 /std:c++17 /W3 /I..\..\amf-sdk\amf encode_latency_probe.cpp /link d3d11.lib dxgi.lib winmm.lib mfplat.lib mfuuid.lib mf.lib ole32.lib oleaut32.lib
       - name: Publish prerelease
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "gamer-probe-${{ github.run_number }}" gamer-probes/mf-encode/mf_encode_probe.exe gamer-probes/mf-encode/check_pattern.py --prerelease --target "${{ github.sha }}" --title "gamer-probe-${{ github.run_number }}" --notes "Gamer D3 probe build"
+          gh release create "gamer-probe-${{ github.run_number }}" gamer-probes/mf-encode/mf_encode_probe.exe gamer-probes/mf-encode/encode_latency_probe.exe gamer-probes/mf-encode/check_pattern.py --prerelease --target "${{ github.sha }}" --title "gamer-probe-${{ github.run_number }}" --notes "Gamer D3 probe build"
