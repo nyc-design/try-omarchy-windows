@@ -203,6 +203,10 @@
       {
         "file": "patches/virglrenderer/0012-log-venus-resource-and-host-memory-failures.patch",
         "sha256": "9d7774c66ea4344d81746d0ba131ce768c15cf2ebf53a4a1e0436ed01ef8404f"
+      },
+      {
+        "file": "patches/virglrenderer/0013-encode-from-gpu-planes-through-dx-interop.patch",
+        "sha256": "a7363f6d8fdd86928d65c8a4709f1e9f93e94e90066b45b9277b8fc2c9e90617"
       }
     ]
   }

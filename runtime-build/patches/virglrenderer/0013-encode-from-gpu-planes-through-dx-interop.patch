@@ -1,0 +1,1069 @@
+From f794cd19864a417cc0b96a7953c40c8030283064 Mon Sep 17 00:00:00 2001
+From: nyc-design <neil@tapiavala.com>
+Date: Sun, 13 Dec 2026 07:56:19 +0000
+Subject: [PATCH] video: encode from GPU planes through WGL_NV_DX_interop2 and
+ an async MFT
+
+Replaces the glGetTexImage readback of the guest picture with a GPU copy:
+the Y and UV plane textures are copied into D3D11 textures registered with
+WGL_NV_DX_interop2 and drawn into an NV12 texture that the hardware MFT
+reads through MFCreateDXGISurfaceBuffer. The MFT is unlocked when
+asynchronous, bound to the D3D11 device through a DXGI device manager, set
+to CBR without B-frames, and driven by its NeedInput and HaveOutput events.
+One frame is in flight at a time for now.
+---
+ src/vrend/virgl_video.h                 |  13 +
+ src/vrend/virgl_video_win32.c           |  95 +++-
+ src/vrend/virgl_video_win32_gpu_input.h | 635 ++++++++++++++++++++++++
+ src/vrend/vrend_video.c                 | 180 +------
+ 4 files changed, 755 insertions(+), 168 deletions(-)
+ create mode 100644 src/vrend/virgl_video_win32_gpu_input.h
+
+diff --git a/src/vrend/virgl_video.h b/src/vrend/virgl_video.h
+index 2e11d79..7101af5 100644
+--- a/src/vrend/virgl_video.h
++++ b/src/vrend/virgl_video.h
+@@ -178,6 +178,19 @@ int virgl_video_buffer_cpu_writeback(struct virgl_video_buffer *buf,
+                                      const void *nv12_data,
+                                      uint32_t nv12_size);
+ 
++/*
++ * Windows encode input (Gamer). Called from encode_upload_picture on vrend's
++ * GL thread with the guest picture's GL plane textures: gl_textures[0] is the
++ * Y plane (R8), gl_textures[1] the interleaved UV plane (RG8), with their GL
++ * targets and sizes. The backend copies them into the encoder's D3D11 input on
++ * the GPU. Returns 0 on success, -1 on failure.
++ */
++int virgl_video_codec_encode_input_from_gl(struct virgl_video_codec *codec,
++                                           const unsigned gl_textures[2],
++                                           const unsigned gl_targets[2],
++                                           const unsigned widths[2],
++                                           const unsigned heights[2]);
++
+ int virgl_video_begin_frame(struct virgl_video_codec *codec,
+                             struct virgl_video_buffer *target);
+ int virgl_video_decode_bitstream(struct virgl_video_codec *codec,
+diff --git a/src/vrend/virgl_video_win32.c b/src/vrend/virgl_video_win32.c
+index 7f89242..7bf7a32 100644
+--- a/src/vrend/virgl_video_win32.c
++++ b/src/vrend/virgl_video_win32.c
+@@ -86,6 +86,7 @@
+ #include <mferror.h>
+ #include <mftransform.h>
+ #include <codecapi.h>
++#include <strmif.h>
+ #include <wmcodecdsp.h>
+ 
+ /* Some MinGW toolchains ship an older Media Foundation header set that
+@@ -326,6 +327,27 @@ struct virgl_video_codec {
+     uint8_t      *encoder_coded_buf;
+     unsigned      encoder_coded_size;
+     unsigned      encoder_coded_capacity;
++
++    /* Gamer: GPU encode input. The guest picture's GL planes are copied into
++     * interop_planes (Y as R8, UV as R8G8) through WGL_NV_DX_interop2, then
++     * drawn into one of the NV12 textures in nv12_ring for the MFT. */
++    HANDLE                    interop_device;
++    ID3D11Texture2D          *interop_planes[2];
++    ID3D11ShaderResourceView *interop_views[2];
++    unsigned int              interop_gl_textures[2];
++    HANDLE                    interop_objects[2];
++    ID3D11Texture2D          *nv12_ring[4];
++    ID3D11RenderTargetView   *nv12_ring_views[4][2];
++    unsigned                  nv12_next;
++    ID3D11Texture2D          *encode_input;   /* set per frame, not owned */
++
++    /* Gamer: hardware MFTs are asynchronous; their input and output follow
++     * METransformNeedInput / METransformHaveOutput events. */
++    IMFDXGIDeviceManager     *dxgi_manager;
++    IMFMediaEventGenerator   *encoder_events;
++    ICodecAPI                *codec_api;
++    bool                      encoder_async;
++    unsigned                  encoder_need_input;
+ };
+ 
+ /*
+@@ -4480,6 +4502,8 @@ static HRESULT encoder_drain_output(struct virgl_video_codec *codec)
+     }
+ }
+ 
++#include "virgl_video_win32_gpu_input.h"
++
+ static int encoder_create_mft(struct virgl_video_codec *codec,
+                               const struct virgl_video_create_codec_args *args)
+ {
+@@ -4509,8 +4533,20 @@ static int encoder_create_mft(struct virgl_video_codec *codec,
+     codec->encoder_fps_den = 1;
+     codec->encoder_bitrate = 8 * 1000 * 1000;   /* 8 Mbps placeholder */
+ 
++    hr = gamer_encoder_prepare(codec);
++    if (FAILED(hr)) {
++        virgl_error("virgl_video_win32: encoder MFT cannot take D3D11 input "
++                    "(hr=0x%lx)\n", (unsigned long)hr);
++        gamer_encoder_release(codec);
++        IMFTransform_Release(codec->encoder_mft);
++        codec->encoder_mft = NULL;
++        virgl_video_mf_release();
++        return -1;
++    }
++
+     hr = encoder_set_types(codec);
+     if (FAILED(hr)) {
++        gamer_encoder_release(codec);
+         IMFTransform_Release(codec->encoder_mft);
+         codec->encoder_mft = NULL;
+         virgl_video_mf_release();
+@@ -4530,14 +4566,28 @@ static void encoder_destroy_mft(struct virgl_video_codec *codec)
+          * MF_E_TRANSFORM_NEED_MORE_INPUT before NOTIFY_END_STREAMING — ffmpeg
+          * mfenc.c follows the same sequence. */
+         if (codec->encoder_stream_started) {
+-            IMFTransform_ProcessMessage(codec->encoder_mft,
+-                                        MFT_MESSAGE_COMMAND_DRAIN, 0);
+-            encoder_drain_output(codec);
++            if (codec->encoder_async) {
++                gamer_drain_async(codec);
++            } else {
++                IMFTransform_ProcessMessage(codec->encoder_mft,
++                                            MFT_MESSAGE_COMMAND_DRAIN, 0);
++                encoder_drain_output(codec);
++            }
+             IMFTransform_ProcessMessage(codec->encoder_mft,
+                                         MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
+             IMFTransform_ProcessMessage(codec->encoder_mft,
+                                         MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
+         }
++        {
++            /* Asynchronous MFTs hold worker threads until shut down. */
++            IMFShutdown *shutdown = NULL;
++            if (SUCCEEDED(IMFTransform_QueryInterface(codec->encoder_mft,
++                    &IID_IMFShutdown, (void **)&shutdown))) {
++                IMFShutdown_Shutdown(shutdown);
++                IMFShutdown_Release(shutdown);
++            }
++        }
++        gamer_encoder_release(codec);
+         IMFTransform_Release(codec->encoder_mft);
+         codec->encoder_mft = NULL;
+         virgl_video_mf_release();
+@@ -4647,16 +4697,12 @@ static int encode_one_frame(struct virgl_video_codec *codec,
+     }
+ 
+     /*
+-     * Ask vrend_video.c to copy the guest-side source NV12 bytes into our
+-     * per-buffer CPU slab via virgl_video_buffer_cpu_writeback(). Without
+-     * this, encoder_build_sample() would fall back to reading the buffer's
+-     * staging texture (which is never written on the encode-only path) and
+-     * the MFT would see a solid green/zeroed frame every time.
+-     *
+-     * The callback shape matches the libva side (virgl_video_dma_buf), but
+-     * on Windows the fd fields are unused — vrend_video.c just needs the
+-     * buffer pointer to find its GL-side planes.
++     * Gamer: vrend_video.c's encode_upload_picture copies the guest picture's
++     * GL planes into codec->encode_input on the GPU, through
++     * virgl_video_codec_encode_input_from_gl(). There is no CPU fallback: a
++     * frame without GPU input fails.
+      */
++    codec->encode_input = NULL;
+     if (g_vid.callbacks && g_vid.callbacks->encode_upload_picture) {
+         struct virgl_video_dma_buf upload_dmabuf;
+         memset(&upload_dmabuf, 0, sizeof(upload_dmabuf));
+@@ -4668,17 +4714,37 @@ static int encode_one_frame(struct virgl_video_codec *codec,
+         upload_dmabuf.num_planes = 0;
+         g_vid.callbacks->encode_upload_picture(codec, &upload_dmabuf);
+     }
++    if (!codec->encode_input) {
++        virgl_error("virgl_video_win32: no GPU encode input for frame %llu\n",
++                    (unsigned long long)codec->encoder_frame_count);
++        return -1;
++    }
+ 
+-    hr = encoder_build_sample(codec, source, kf, &in_sample);
++    hr = gamer_build_gpu_sample(codec, &in_sample);
+     if (FAILED(hr) || !in_sample) {
+-        virgl_error("virgl_video_win32: encoder_build_sample failed 0x%lx\n",
++        virgl_error("virgl_video_win32: gamer_build_gpu_sample failed 0x%lx\n",
+                     (unsigned long)hr);
+         return -1;
+     }
++    if (kf || codec->encoder_frame_count == 0) {
++        IMFSample_SetUINT32(in_sample, &MFSampleExtension_CleanPoint, 1);
++        if (codec->encoder_frame_count > 0)
++            gamer_codec_api_set(codec, &gamer_CODECAPI_AVEncVideoForceKeyFrame, 1);
++    }
+ 
+     /* Drop any residue from a prior call. */
+     codec->encoder_coded_size = 0;
+ 
++    if (codec->encoder_async) {
++        hr = gamer_encode_async(codec, in_sample);
++        IMFSample_Release(in_sample);
++        if (FAILED(hr)) {
++            virgl_error("virgl_video_win32: async encode failed 0x%lx\n",
++                        (unsigned long)hr);
++            return -1;
++        }
++        codec->encoder_frame_count++;
++    } else {
+     hr = IMFTransform_ProcessInput(codec->encoder_mft, 0, in_sample, 0);
+     IMFSample_Release(in_sample);
+     if (FAILED(hr)) {
+@@ -4694,6 +4760,7 @@ static int encode_one_frame(struct virgl_video_codec *codec,
+                     (unsigned long)hr);
+         return -1;
+     }
++    }
+ 
+     /* Hand the coded bytes back to vrend_video.c. The callback signature
+      * wants num_coded_bufs + coded_bufs + coded_sizes arrays; we publish a
+diff --git a/src/vrend/virgl_video_win32_gpu_input.h b/src/vrend/virgl_video_win32_gpu_input.h
+new file mode 100644
+index 0000000..882b911
+--- /dev/null
++++ b/src/vrend/virgl_video_win32_gpu_input.h
+@@ -0,0 +1,635 @@
++/*
++ * Gamer: GPU encode input and asynchronous MFT handling for
++ * virgl_video_win32.c, which includes this file once, just before
++ * encode_one_frame().
++ *
++ * vrend_video.c calls virgl_video_codec_encode_input_from_gl() on its GL
++ * thread with the guest picture's Y (R8) and UV (RG8) plane textures. They
++ * are copied into D3D11 textures registered with WGL_NV_DX_interop2, and a
++ * D3D11 draw writes them into the two planes of an NV12 texture that the MFT
++ * reads through MFCreateDXGISurfaceBuffer. No pixel reaches the CPU.
++ * Proven standalone on AMD by Gamer's mf_encode_probe (gate D4.1).
++ */
++#include <GL/gl.h>
++#include <d3dcompiler.h>
++
++#define GAMER_GL_TEXTURE_2D           0x0DE1
++#define GAMER_WGL_ACCESS_READ_WRITE   0x0001
++#define GAMER_ENCODE_EVENT_TIMEOUT_MS 1000
++
++DEFINE_GUID(gamer_CODECAPI_AVEncCommonRateControlMode,
++    0x1c0608e9, 0x370c, 0x4710, 0x8a, 0x58, 0xcb, 0x61, 0x81, 0xc4, 0x24, 0x23);
++DEFINE_GUID(gamer_CODECAPI_AVEncMPVDefaultBPictureCount,
++    0x8d390aac, 0xdc5c, 0x4200, 0xb5, 0x7f, 0x81, 0x4d, 0x04, 0xba, 0xba, 0xb2);
++DEFINE_GUID(gamer_CODECAPI_AVEncVideoForceKeyFrame,
++    0x398c1b98, 0x8353, 0x475a, 0x9e, 0xf2, 0x8f, 0x26, 0x5d, 0x26, 0x03, 0x45);
++
++typedef PROC   (WINAPI *gamer_pfn_wglGetProcAddress)(LPCSTR);
++typedef HGLRC  (WINAPI *gamer_pfn_wglGetCurrentContext)(void);
++typedef HANDLE (WINAPI *gamer_pfn_wglDXOpenDeviceNV)(void *);
++typedef BOOL   (WINAPI *gamer_pfn_wglDXCloseDeviceNV)(HANDLE);
++typedef HANDLE (WINAPI *gamer_pfn_wglDXRegisterObjectNV)(HANDLE, void *, GLuint, GLenum, GLenum);
++typedef BOOL   (WINAPI *gamer_pfn_wglDXUnregisterObjectNV)(HANDLE, HANDLE);
++typedef BOOL   (WINAPI *gamer_pfn_wglDXLockObjectsNV)(HANDLE, GLint, HANDLE *);
++typedef void   (APIENTRY *gamer_pfn_glGenTextures)(GLsizei, GLuint *);
++typedef void   (APIENTRY *gamer_pfn_glDeleteTextures)(GLsizei, const GLuint *);
++typedef GLenum (APIENTRY *gamer_pfn_glGetError)(void);
++typedef void   (APIENTRY *gamer_pfn_glCopyImageSubData)(
++        GLuint, GLenum, GLint, GLint, GLint, GLint,
++        GLuint, GLenum, GLint, GLint, GLint, GLint, GLsizei, GLsizei, GLsizei);
++typedef HRESULT (WINAPI *gamer_pfn_D3DCompile)(
++        LPCVOID, SIZE_T, LPCSTR, const D3D_SHADER_MACRO *, ID3DInclude *,
++        LPCSTR, LPCSTR, UINT, UINT, ID3DBlob **, ID3DBlob **);
++
++/* Entry points and shaders shared by every encoder. They are resolved on the
++ * first encoded frame, on vrend's GL thread with its WGL context current. */
++static struct {
++    bool tried, ready;
++    gamer_pfn_wglGetCurrentContext    wglGetCurrentContext;
++    gamer_pfn_wglDXOpenDeviceNV       wglDXOpenDeviceNV;
++    gamer_pfn_wglDXCloseDeviceNV      wglDXCloseDeviceNV;
++    gamer_pfn_wglDXRegisterObjectNV   wglDXRegisterObjectNV;
++    gamer_pfn_wglDXUnregisterObjectNV wglDXUnregisterObjectNV;
++    gamer_pfn_wglDXLockObjectsNV      wglDXLockObjectsNV;
++    gamer_pfn_wglDXLockObjectsNV      wglDXUnlockObjectsNV;
++    gamer_pfn_glGenTextures           glGenTextures;
++    gamer_pfn_glDeleteTextures        glDeleteTextures;
++    gamer_pfn_glGetError              glGetError;
++    gamer_pfn_glCopyImageSubData      glCopyImageSubData;
++    ID3D11VertexShader *vertex_shader;
++    ID3D11PixelShader  *copy_shaders[2];   /* [0] Y plane, [1] UV plane */
++} g_gpu_input;
++
++static const char *gamer_fullscreen_vs =
++    "float4 main(uint id : SV_VertexID) : SV_Position {"
++    "  float2 p = float2((id << 1) & 2, id & 2);"
++    "  return float4(p * float2(2, -2) + float2(-1, 1), 0, 1); }";
++static const char *gamer_copy_ps[2] = {
++    "Texture2D<float> plane : register(t0);"
++    "float main(float4 pos : SV_Position) : SV_Target {"
++    "  return plane.Load(int3(pos.xy, 0)); }",
++    "Texture2D<float2> plane : register(t0);"
++    "float2 main(float4 pos : SV_Position) : SV_Target {"
++    "  return plane.Load(int3(pos.xy, 0)); }",
++};
++
++/* Compiles shader_source for target ("vs_5_0" or "ps_5_0") with the system's
++ * d3dcompiler_47.dll and returns the bytecode blob, or NULL on failure. */
++static ID3DBlob *gamer_compile_shader(gamer_pfn_D3DCompile compile,
++                                      const char *shader_source,
++                                      const char *target)
++{
++    ID3DBlob *code = NULL, *errors = NULL;
++    HRESULT hr = compile(shader_source, strlen(shader_source), NULL, NULL,
++                         NULL, "main", target, 0, 0, &code, &errors);
++    if (FAILED(hr)) {
++        virgl_error("virgl_video_win32: D3DCompile(%s) failed 0x%lx: %s\n",
++                    target, (unsigned long)hr,
++                    errors ? (const char *)ID3D10Blob_GetBufferPointer(errors)
++                           : "");
++        code = NULL;
++    }
++    if (errors)
++        ID3D10Blob_Release(errors);
++    return code;
++}
++
++/* Resolves the WGL/GL entry points and builds the plane-copy shaders once.
++ * Returns false, with a logged reason, when GPU encode input is impossible;
++ * there is deliberately no CPU fallback. */
++static bool gamer_gpu_input_ready(void)
++{
++    HMODULE opengl, compiler;
++    gamer_pfn_wglGetProcAddress get_proc;
++    gamer_pfn_D3DCompile compile;
++    ID3DBlob *blob;
++    HRESULT hr;
++
++    if (g_gpu_input.tried)
++        return g_gpu_input.ready;
++    g_gpu_input.tried = true;
++
++    opengl = GetModuleHandleA("opengl32.dll");
++    if (!opengl) {
++        virgl_error("virgl_video_win32: encode input needs WGL; opengl32.dll "
++                    "is not loaded\n");
++        return false;
++    }
++    get_proc = (gamer_pfn_wglGetProcAddress)(void *)GetProcAddress(opengl, "wglGetProcAddress");
++    g_gpu_input.wglGetCurrentContext = (gamer_pfn_wglGetCurrentContext)(void *)
++        GetProcAddress(opengl, "wglGetCurrentContext");
++    g_gpu_input.glGenTextures = (gamer_pfn_glGenTextures)(void *)GetProcAddress(opengl, "glGenTextures");
++    g_gpu_input.glDeleteTextures = (gamer_pfn_glDeleteTextures)(void *)GetProcAddress(opengl, "glDeleteTextures");
++    g_gpu_input.glGetError = (gamer_pfn_glGetError)(void *)GetProcAddress(opengl, "glGetError");
++    if (!get_proc || !g_gpu_input.wglGetCurrentContext ||
++        !g_gpu_input.wglGetCurrentContext()) {
++        virgl_error("virgl_video_win32: encode input needs a current WGL "
++                    "context on the renderer thread\n");
++        return false;
++    }
++    g_gpu_input.wglDXOpenDeviceNV = (gamer_pfn_wglDXOpenDeviceNV)(void *)get_proc("wglDXOpenDeviceNV");
++    g_gpu_input.wglDXCloseDeviceNV = (gamer_pfn_wglDXCloseDeviceNV)(void *)get_proc("wglDXCloseDeviceNV");
++    g_gpu_input.wglDXRegisterObjectNV = (gamer_pfn_wglDXRegisterObjectNV)(void *)get_proc("wglDXRegisterObjectNV");
++    g_gpu_input.wglDXUnregisterObjectNV = (gamer_pfn_wglDXUnregisterObjectNV)(void *)get_proc("wglDXUnregisterObjectNV");
++    g_gpu_input.wglDXLockObjectsNV = (gamer_pfn_wglDXLockObjectsNV)(void *)get_proc("wglDXLockObjectsNV");
++    g_gpu_input.wglDXUnlockObjectsNV = (gamer_pfn_wglDXLockObjectsNV)(void *)get_proc("wglDXUnlockObjectsNV");
++    g_gpu_input.glCopyImageSubData = (gamer_pfn_glCopyImageSubData)(void *)get_proc("glCopyImageSubData");
++    if (!g_gpu_input.wglDXOpenDeviceNV || !g_gpu_input.wglDXRegisterObjectNV ||
++        !g_gpu_input.wglDXLockObjectsNV || !g_gpu_input.wglDXUnlockObjectsNV ||
++        !g_gpu_input.glCopyImageSubData || !g_gpu_input.glGenTextures ||
++        !g_gpu_input.glGetError) {
++        virgl_error("virgl_video_win32: encode input needs WGL_NV_DX_interop2 "
++                    "and glCopyImageSubData\n");
++        return false;
++    }
++
++    compiler = LoadLibraryA("d3dcompiler_47.dll");
++    compile = compiler ? (gamer_pfn_D3DCompile)(void *)GetProcAddress(compiler, "D3DCompile") : NULL;
++    if (!compile) {
++        virgl_error("virgl_video_win32: d3dcompiler_47.dll not available\n");
++        return false;
++    }
++    blob = gamer_compile_shader(compile, gamer_fullscreen_vs, "vs_5_0");
++    if (!blob)
++        return false;
++    hr = ID3D11Device_CreateVertexShader(g_vid.device,
++            ID3D10Blob_GetBufferPointer(blob), ID3D10Blob_GetBufferSize(blob),
++            NULL, &g_gpu_input.vertex_shader);
++    ID3D10Blob_Release(blob);
++    if (FAILED(hr))
++        return false;
++    for (unsigned i = 0; i < 2; i++) {
++        blob = gamer_compile_shader(compile, gamer_copy_ps[i], "ps_5_0");
++        if (!blob)
++            return false;
++        hr = ID3D11Device_CreatePixelShader(g_vid.device,
++                ID3D10Blob_GetBufferPointer(blob), ID3D10Blob_GetBufferSize(blob),
++                NULL, &g_gpu_input.copy_shaders[i]);
++        ID3D10Blob_Release(blob);
++        if (FAILED(hr))
++            return false;
++    }
++
++    g_gpu_input.ready = true;
++    {
++        /* Interop needs GL and D3D11 on the same adapter; log both LUIDs. */
++        typedef void (APIENTRY *gamer_pfn_glGetUnsignedBytevEXT)(GLenum, GLubyte *);
++        gamer_pfn_glGetUnsignedBytevEXT get_bytes =
++            (gamer_pfn_glGetUnsignedBytevEXT)(void *)get_proc("glGetUnsignedBytevEXT");
++        IDXGIDevice *dxgi_device = NULL;
++        IDXGIAdapter *adapter = NULL;
++        DXGI_ADAPTER_DESC desc;
++        LUID gl_luid = { 0, 0 };
++
++        memset(&desc, 0, sizeof(desc));
++        if (get_bytes)
++            get_bytes(0x9599 /* GL_DEVICE_LUID_EXT */, (GLubyte *)&gl_luid);
++        while (g_gpu_input.glGetError() != GL_NO_ERROR) { }
++        if (SUCCEEDED(ID3D11Device_QueryInterface(g_vid.device, &IID_IDXGIDevice,
++                                                  (void **)&dxgi_device))) {
++            if (SUCCEEDED(IDXGIDevice_GetAdapter(dxgi_device, &adapter))) {
++                IDXGIAdapter_GetDesc(adapter, &desc);
++                IDXGIAdapter_Release(adapter);
++            }
++            IDXGIDevice_Release(dxgi_device);
++        }
++        virgl_info("virgl_video_win32: GPU encode input ready (WGL_NV_DX_interop2); "
++                   "D3D11 LUID %08lx:%08lx, GL LUID %08lx:%08lx\n",
++                   (unsigned long)desc.AdapterLuid.HighPart, desc.AdapterLuid.LowPart,
++                   (unsigned long)gl_luid.HighPart, gl_luid.LowPart);
++    }
++    return true;
++}
++
++static ID3D11Texture2D *gamer_create_texture(unsigned width, unsigned height,
++                                             DXGI_FORMAT format, UINT bind_flags)
++{
++    D3D11_TEXTURE2D_DESC desc;
++    ID3D11Texture2D *texture = NULL;
++
++    memset(&desc, 0, sizeof(desc));
++    desc.Width = width;
++    desc.Height = height;
++    desc.MipLevels = 1;
++    desc.ArraySize = 1;
++    desc.Format = format;
++    desc.SampleDesc.Count = 1;
++    desc.Usage = D3D11_USAGE_DEFAULT;
++    desc.BindFlags = bind_flags;
++    if (FAILED(ID3D11Device_CreateTexture2D(g_vid.device, &desc, NULL, &texture)))
++        return NULL;
++    return texture;
++}
++
++/* Releases codec's interop and NV12 ring. GL objects are only unregistered
++ * when a WGL context is current, since this may run during teardown. */
++static void gamer_encode_input_destroy(struct virgl_video_codec *codec)
++{
++    bool have_gl = g_gpu_input.ready && g_gpu_input.wglGetCurrentContext();
++
++    for (unsigned i = 0; i < 2; i++) {
++        if (codec->interop_objects[i] && have_gl)
++            g_gpu_input.wglDXUnregisterObjectNV(codec->interop_device,
++                                                codec->interop_objects[i]);
++        codec->interop_objects[i] = NULL;
++        if (codec->interop_views[i])
++            ID3D11ShaderResourceView_Release(codec->interop_views[i]);
++        if (codec->interop_planes[i])
++            ID3D11Texture2D_Release(codec->interop_planes[i]);
++        codec->interop_views[i] = NULL;
++        codec->interop_planes[i] = NULL;
++    }
++    if (have_gl && codec->interop_gl_textures[0])
++        g_gpu_input.glDeleteTextures(2, codec->interop_gl_textures);
++    codec->interop_gl_textures[0] = codec->interop_gl_textures[1] = 0;
++    if (codec->interop_device && have_gl)
++        g_gpu_input.wglDXCloseDeviceNV(codec->interop_device);
++    codec->interop_device = NULL;
++    for (unsigned slot = 0; slot < 4; slot++) {
++        for (unsigned i = 0; i < 2; i++) {
++            if (codec->nv12_ring_views[slot][i])
++                ID3D11RenderTargetView_Release(codec->nv12_ring_views[slot][i]);
++            codec->nv12_ring_views[slot][i] = NULL;
++        }
++        if (codec->nv12_ring[slot])
++            ID3D11Texture2D_Release(codec->nv12_ring[slot]);
++        codec->nv12_ring[slot] = NULL;
++    }
++    codec->encode_input = NULL;
++}
++
++/* Creates codec's interop planes, registers them with GL and creates the NV12
++ * ring, all at the encoder's frame size. Returns 0 or -1. */
++static int gamer_encode_input_init(struct virgl_video_codec *codec)
++{
++    static const DXGI_FORMAT plane_formats[2] = { DXGI_FORMAT_R8_UNORM,
++                                                  DXGI_FORMAT_R8G8_UNORM };
++    unsigned width = codec->encoder_width, height = codec->encoder_height;
++
++    codec->interop_device = g_gpu_input.wglDXOpenDeviceNV(g_vid.device);
++    if (!codec->interop_device) {
++        virgl_error("virgl_video_win32: wglDXOpenDeviceNV failed (%lu)\n",
++                    GetLastError());
++        return -1;
++    }
++    g_gpu_input.glGenTextures(2, codec->interop_gl_textures);
++    for (unsigned i = 0; i < 2; i++) {
++        unsigned plane_width = i ? width / 2 : width;
++        unsigned plane_height = i ? height / 2 : height;
++
++        codec->interop_planes[i] = gamer_create_texture(plane_width, plane_height,
++                plane_formats[i], D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET);
++        if (!codec->interop_planes[i] ||
++            FAILED(ID3D11Device_CreateShaderResourceView(g_vid.device,
++                    (ID3D11Resource *)codec->interop_planes[i], NULL,
++                    &codec->interop_views[i])))
++            return -1;
++        codec->interop_objects[i] = g_gpu_input.wglDXRegisterObjectNV(
++                codec->interop_device, codec->interop_planes[i],
++                codec->interop_gl_textures[i], GAMER_GL_TEXTURE_2D,
++                GAMER_WGL_ACCESS_READ_WRITE);
++        if (!codec->interop_objects[i]) {
++            virgl_error("virgl_video_win32: wglDXRegisterObjectNV(plane %u) "
++                        "failed (%lu)\n", i, GetLastError());
++            return -1;
++        }
++    }
++    for (unsigned slot = 0; slot < 4; slot++) {
++        codec->nv12_ring[slot] = gamer_create_texture(width, height,
++                DXGI_FORMAT_NV12, D3D11_BIND_RENDER_TARGET);
++        if (!codec->nv12_ring[slot])
++            return -1;
++        for (unsigned i = 0; i < 2; i++) {
++            D3D11_RENDER_TARGET_VIEW_DESC view_desc;
++            memset(&view_desc, 0, sizeof(view_desc));
++            view_desc.Format = plane_formats[i];
++            view_desc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
++            if (FAILED(ID3D11Device_CreateRenderTargetView(g_vid.device,
++                    (ID3D11Resource *)codec->nv12_ring[slot], &view_desc,
++                    &codec->nv12_ring_views[slot][i])))
++                return -1;
++        }
++    }
++    virgl_info("virgl_video_win32: encode input %ux%u via WGL_NV_DX_interop2\n",
++               width, height);
++    return 0;
++}
++
++int virgl_video_codec_encode_input_from_gl(struct virgl_video_codec *codec,
++                                           const unsigned gl_textures[2],
++                                           const unsigned gl_targets[2],
++                                           const unsigned widths[2],
++                                           const unsigned heights[2])
++{
++    unsigned slot;
++    GLenum gl_error;
++
++    if (!codec || !codec->encoder_mft || !gamer_gpu_input_ready())
++        return -1;
++    if (!codec->interop_device && gamer_encode_input_init(codec) != 0) {
++        gamer_encode_input_destroy(codec);
++        return -1;
++    }
++
++    while (g_gpu_input.glGetError() != GL_NO_ERROR) { }
++    if (!g_gpu_input.wglDXLockObjectsNV(codec->interop_device, 2,
++                                        codec->interop_objects)) {
++        virgl_error("virgl_video_win32: wglDXLockObjectsNV failed (%lu)\n",
++                    GetLastError());
++        return -1;
++    }
++    for (unsigned i = 0; i < 2; i++) {
++        unsigned plane_width = i ? codec->encoder_width / 2 : codec->encoder_width;
++        unsigned plane_height = i ? codec->encoder_height / 2 : codec->encoder_height;
++        /* Pictures arrive padded (1080p as 1920x1088); copy the coded size. */
++        g_gpu_input.glCopyImageSubData(gl_textures[i], gl_targets[i], 0, 0, 0, 0,
++                codec->interop_gl_textures[i], GAMER_GL_TEXTURE_2D, 0, 0, 0, 0,
++                MIN2(widths[i], plane_width), MIN2(heights[i], plane_height), 1);
++    }
++    gl_error = g_gpu_input.glGetError();
++    g_gpu_input.wglDXUnlockObjectsNV(codec->interop_device, 2,
++                                     codec->interop_objects);
++    if (gl_error != GL_NO_ERROR) {
++        virgl_error("virgl_video_win32: plane copy failed, GL error 0x%x\n",
++                    gl_error);
++        return -1;
++    }
++
++    slot = codec->nv12_next++ % 4;
++    ID3D11DeviceContext_IASetPrimitiveTopology(g_vid.context,
++            D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
++    ID3D11DeviceContext_IASetInputLayout(g_vid.context, NULL);
++    ID3D11DeviceContext_VSSetShader(g_vid.context, g_gpu_input.vertex_shader, NULL, 0);
++    for (unsigned i = 0; i < 2; i++) {
++        D3D11_VIEWPORT viewport = { 0, 0,
++            (float)(i ? codec->encoder_width / 2 : codec->encoder_width),
++            (float)(i ? codec->encoder_height / 2 : codec->encoder_height), 0, 1 };
++        ID3D11ShaderResourceView *no_view = NULL;
++
++        ID3D11DeviceContext_RSSetViewports(g_vid.context, 1, &viewport);
++        ID3D11DeviceContext_OMSetRenderTargets(g_vid.context, 1,
++                &codec->nv12_ring_views[slot][i], NULL);
++        ID3D11DeviceContext_PSSetShader(g_vid.context,
++                g_gpu_input.copy_shaders[i], NULL, 0);
++        ID3D11DeviceContext_PSSetShaderResources(g_vid.context, 0, 1,
++                &codec->interop_views[i]);
++        ID3D11DeviceContext_Draw(g_vid.context, 3, 0);
++        ID3D11DeviceContext_PSSetShaderResources(g_vid.context, 0, 1, &no_view);
++    }
++    {
++        ID3D11RenderTargetView *no_target = NULL;
++        ID3D11DeviceContext_OMSetRenderTargets(g_vid.context, 1, &no_target, NULL);
++    }
++    codec->encode_input = codec->nv12_ring[slot];
++    return 0;
++}
++
++/* Wraps codec->encode_input in an IMFSample with the frame's time. */
++static HRESULT gamer_build_gpu_sample(struct virgl_video_codec *codec,
++                                      IMFSample **out_sample)
++{
++    IMFMediaBuffer *buffer = NULL;
++    IMF2DBuffer *buffer_2d = NULL;
++    IMFSample *sample = NULL;
++    DWORD length = 0;
++    UINT64 duration;
++    HRESULT hr;
++
++    *out_sample = NULL;
++    hr = MFCreateDXGISurfaceBuffer(&IID_ID3D11Texture2D,
++                                   (IUnknown *)codec->encode_input, 0, FALSE,
++                                   &buffer);
++    if (FAILED(hr))
++        return hr;
++    if (SUCCEEDED(IMFMediaBuffer_QueryInterface(buffer, &IID_IMF2DBuffer,
++                                                (void **)&buffer_2d))) {
++        IMF2DBuffer_GetContiguousLength(buffer_2d, &length);
++        IMF2DBuffer_Release(buffer_2d);
++    }
++    IMFMediaBuffer_SetCurrentLength(buffer, length);
++    hr = MFCreateSample(&sample);
++    if (SUCCEEDED(hr))
++        hr = IMFSample_AddBuffer(sample, buffer);
++    IMFMediaBuffer_Release(buffer);
++    if (FAILED(hr)) {
++        if (sample)
++            IMFSample_Release(sample);
++        return hr;
++    }
++    duration = (UINT64)10000000ULL *
++               (codec->encoder_fps_den ? codec->encoder_fps_den : 1) /
++               (codec->encoder_fps_num ? codec->encoder_fps_num : 30);
++    IMFSample_SetSampleTime(sample, (LONGLONG)(codec->encoder_frame_count * duration));
++    IMFSample_SetSampleDuration(sample, (LONGLONG)duration);
++    *out_sample = sample;
++    return S_OK;
++}
++
++/* Calls ProcessOutput once, after METransformHaveOutput, and appends the coded
++ * bytes to codec's coded buffer. */
++static HRESULT gamer_process_one_output(struct virgl_video_codec *codec)
++{
++    MFT_OUTPUT_STREAM_INFO stream_info;
++    MFT_OUTPUT_DATA_BUFFER output;
++    IMFSample *own_sample = NULL;
++    DWORD status = 0;
++    HRESULT hr;
++
++    memset(&stream_info, 0, sizeof(stream_info));
++    memset(&output, 0, sizeof(output));
++    hr = IMFTransform_GetOutputStreamInfo(codec->encoder_mft, 0, &stream_info);
++    if (FAILED(hr))
++        return hr;
++    if (!(stream_info.dwFlags & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES |
++                                 MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES))) {
++        IMFMediaBuffer *buffer = NULL;
++        hr = MFCreateMemoryBuffer(stream_info.cbSize ? stream_info.cbSize : 4 << 20,
++                                  &buffer);
++        if (FAILED(hr))
++            return hr;
++        hr = MFCreateSample(&own_sample);
++        if (SUCCEEDED(hr))
++            IMFSample_AddBuffer(own_sample, buffer);
++        IMFMediaBuffer_Release(buffer);
++        if (FAILED(hr))
++            return hr;
++        output.pSample = own_sample;
++    }
++    hr = IMFTransform_ProcessOutput(codec->encoder_mft, 0, 1, &output, &status);
++    if (output.pEvents)
++        IUnknown_Release((IUnknown *)output.pEvents);
++    if (hr == MF_E_TRANSFORM_STREAM_CHANGE) {
++        IMFMediaType *new_type = NULL;
++        if (own_sample)
++            IMFSample_Release(own_sample);
++        hr = IMFTransform_GetOutputAvailableType(codec->encoder_mft, 0, 0, &new_type);
++        if (SUCCEEDED(hr)) {
++            hr = IMFTransform_SetOutputType(codec->encoder_mft, 0, new_type, 0);
++            IMFMediaType_Release(new_type);
++        }
++        return hr;
++    }
++    if (SUCCEEDED(hr) && output.pSample)
++        hr = encoder_collect_output(codec, output.pSample);
++    if (output.pSample)
++        IMFSample_Release(output.pSample);
++    return hr;
++}
++
++/* Handles one queued MFT event, waiting until deadline (GetTickCount64) for
++ * one to arrive. Sets *got_output when the event delivered coded data and
++ * *drained when the MFT finished a drain; either pointer may be NULL. */
++static HRESULT gamer_pump_event(struct virgl_video_codec *codec,
++                                ULONGLONG deadline, bool *got_output,
++                                bool *drained)
++{
++    IMFMediaEvent *event = NULL;
++    MediaEventType type = MEUnknown;
++    HRESULT hr;
++
++    for (;;) {
++        hr = IMFMediaEventGenerator_GetEvent(codec->encoder_events,
++                                             MF_EVENT_FLAG_NO_WAIT, &event);
++        if (hr != MF_E_NO_EVENTS_AVAILABLE)
++            break;
++        if (GetTickCount64() > deadline)
++            return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
++        SwitchToThread();
++    }
++    if (FAILED(hr))
++        return hr;
++    IMFMediaEvent_GetType(event, &type);
++    IMFMediaEvent_Release(event);
++    if (type == METransformNeedInput) {
++        codec->encoder_need_input++;
++    } else if (type == METransformHaveOutput) {
++        hr = gamer_process_one_output(codec);
++        if (got_output)
++            *got_output = true;
++    } else if (type == METransformDrainComplete && drained) {
++        *drained = true;
++    }
++    return hr;
++}
++
++/* Feeds sample to an asynchronous MFT and waits for its coded output. First
++ * cut: one frame in flight, which suits low-latency encoders that emit each
++ * frame before asking for the next (AMD's does, see gate D3). */
++static HRESULT gamer_encode_async(struct virgl_video_codec *codec,
++                                  IMFSample *sample)
++{
++    ULONGLONG deadline = GetTickCount64() + GAMER_ENCODE_EVENT_TIMEOUT_MS;
++    bool got_output = false;
++    HRESULT hr;
++
++    while (codec->encoder_need_input == 0) {
++        hr = gamer_pump_event(codec, deadline, NULL, NULL);
++        if (FAILED(hr))
++            return hr;
++    }
++    hr = IMFTransform_ProcessInput(codec->encoder_mft, 0, sample, 0);
++    if (FAILED(hr))
++        return hr;
++    codec->encoder_need_input--;
++    while (!got_output) {
++        hr = gamer_pump_event(codec, deadline, &got_output, NULL);
++        if (FAILED(hr))
++            return hr;
++    }
++    return S_OK;
++}
++
++/* Drains an asynchronous MFT at teardown, giving up after the event timeout. */
++static void gamer_drain_async(struct virgl_video_codec *codec)
++{
++    ULONGLONG deadline = GetTickCount64() + GAMER_ENCODE_EVENT_TIMEOUT_MS;
++    bool drained = false;
++
++    if (FAILED(IMFTransform_ProcessMessage(codec->encoder_mft,
++                                           MFT_MESSAGE_COMMAND_DRAIN, 0)))
++        return;
++    while (!drained) {
++        if (FAILED(gamer_pump_event(codec, deadline, NULL, &drained)))
++            return;
++    }
++}
++
++static void gamer_codec_api_set(struct virgl_video_codec *codec,
++                                const GUID *property, ULONG value)
++{
++    VARIANT variant;
++
++    if (!codec->codec_api)
++        return;
++    VariantInit(&variant);
++    variant.vt = VT_UI4;
++    variant.ulVal = value;
++    ICodecAPI_SetValue(codec->codec_api, property, &variant);
++}
++
++/* Prepares a freshly activated hardware MFT for GPU input: unlocks an
++ * asynchronous MFT, requires D3D11 awareness, binds g_vid.device through a
++ * DXGI device manager, and asks for CBR without B-frames. Returns S_OK or the
++ * failing HRESULT. */
++static HRESULT gamer_encoder_prepare(struct virgl_video_codec *codec)
++{
++    IMFAttributes *attributes = NULL;
++    UINT32 is_async = 0, is_d3d11_aware = 0;
++    UINT reset_token = 0;
++    HRESULT hr;
++
++    hr = IMFTransform_GetAttributes(codec->encoder_mft, &attributes);
++    if (FAILED(hr))
++        return hr;
++    IMFAttributes_GetUINT32(attributes, &MF_TRANSFORM_ASYNC, &is_async);
++    IMFAttributes_GetUINT32(attributes, &MF_SA_D3D11_AWARE, &is_d3d11_aware);
++    if (is_async)
++        IMFAttributes_SetUINT32(attributes, &MF_TRANSFORM_ASYNC_UNLOCK, TRUE);
++    IMFAttributes_Release(attributes);
++    virgl_info("virgl_video_win32: encoder MFT async=%u d3d11_aware=%u\n",
++               is_async, is_d3d11_aware);
++    if (!is_d3d11_aware)
++        return MF_E_UNSUPPORTED_D3D_TYPE;
++
++    if (is_async) {
++        hr = IMFTransform_QueryInterface(codec->encoder_mft,
++                &IID_IMFMediaEventGenerator, (void **)&codec->encoder_events);
++        if (FAILED(hr))
++            return hr;
++        codec->encoder_async = true;
++    }
++    hr = MFCreateDXGIDeviceManager(&reset_token, &codec->dxgi_manager);
++    if (SUCCEEDED(hr))
++        hr = IMFDXGIDeviceManager_ResetDevice(codec->dxgi_manager,
++                                              (IUnknown *)g_vid.device,
++                                              reset_token);
++    if (SUCCEEDED(hr))
++        hr = IMFTransform_ProcessMessage(codec->encoder_mft,
++                MFT_MESSAGE_SET_D3D_MANAGER, (ULONG_PTR)codec->dxgi_manager);
++    if (FAILED(hr))
++        return hr;
++    if (SUCCEEDED(IMFTransform_QueryInterface(codec->encoder_mft, &IID_ICodecAPI,
++                                              (void **)&codec->codec_api))) {
++        gamer_codec_api_set(codec, &gamer_CODECAPI_AVEncCommonRateControlMode,
++                            eAVEncCommonRateControlMode_CBR);
++        gamer_codec_api_set(codec, &gamer_CODECAPI_AVEncMPVDefaultBPictureCount, 0);
++    }
++    return S_OK;
++}
++
++/* Releases what gamer_encoder_prepare() and the GPU input created. */
++static void gamer_encoder_release(struct virgl_video_codec *codec)
++{
++    gamer_encode_input_destroy(codec);
++    if (codec->codec_api)
++        ICodecAPI_Release(codec->codec_api);
++    if (codec->encoder_events)
++        IMFMediaEventGenerator_Release(codec->encoder_events);
++    if (codec->dxgi_manager)
++        IMFDXGIDeviceManager_Release(codec->dxgi_manager);
++    codec->codec_api = NULL;
++    codec->encoder_events = NULL;
++    codec->dxgi_manager = NULL;
++    codec->encoder_async = false;
++    codec->encoder_need_input = 0;
++}
+diff --git a/src/vrend/vrend_video.c b/src/vrend/vrend_video.c
+index 65bd341..c62b6c5 100644
+--- a/src/vrend/vrend_video.c
++++ b/src/vrend/vrend_video.c
+@@ -570,164 +570,36 @@ static void vrend_video_decode_completed(
+ 
+ #if VREND_VIDEO_WIN32_CPU_UPLOAD
+ /*
+- * Mirror of sync_cpu_planes_to_video_buffer() for the encode direction. The
+- * Windows backend cannot reach the guest's GL textures directly (no DMA-BUF,
+- * no WGL_NV_DX_interop2 yet), so we pull each plane back to CPU with
+- * glGetTexImage, interleave the chroma if the guest laid it out as I420, and
+- * hand the packed NV12 blob off to the backend via
+- * virgl_video_buffer_cpu_writeback(). The backend then has everything
+- * encoder_build_sample() needs on its next ProcessInput.
+- *
+- * Assumes 4:2:0 chroma subsampling (NV12 or I420/YV12). 4:2:2 / 4:4:4
+- * encoder surfaces are not expected here — Mesa's gallium video frontend
+- * currently hard-codes NV12 / I420 for virgl encode paths, and the MFT input
+- * type is already set to MFVideoFormat_NV12, so any other layout would
+- * mis-encode regardless. If the guest ever sends YV12 (V before U), the
+- * interleave loop below would swap chroma channels; detecting that would
+- * require inspecting the pipe_format on the guest-side resource, which isn't
+- * plumbed through to this layer.
++ * Gamer: hands the guest picture's GL plane textures (Y as R8, interleaved UV
++ * as RG8) to the Windows encoder, which copies them into its D3D11 input on
++ * the GPU. Replaces WINQ's glGetTexImage readback; only NV12 sources (two
++ * planes) are supported.
+  */
+-static int sync_video_buffer_to_cpu_slab(struct vrend_video_buffer *buf)
++static int encode_input_from_gl(struct vrend_video_buffer *buf,
++                                struct virgl_video_codec *codec)
+ {
+-    struct vrend_resource *y_res;
+-    unsigned y_w, y_h;
+-    size_t y_size, uv_size, nv12_size;
+-    uint8_t *nv12 = NULL;
+-    uint8_t *y_scratch = NULL;
+-    uint8_t *uv_scratch = NULL;
+-    uint8_t *u_scratch = NULL;
+-    uint8_t *v_scratch = NULL;
+-    int ret = -1;
+-
+-    if (buf->num_planes == 0)
+-        return -1;
++    unsigned textures[2], targets[2], widths[2], heights[2];
+ 
+-    /* Size the encode source off the Y-plane resource so we pick up the
+-     * guest's true coded dimensions even if the backend rounded them. */
+-    y_res = vrend_renderer_ctx_res_lookup(buf->ctx->ctx,
+-                                          buf->planes[0].res_handle);
+-    if (!y_res) {
+-        virgl_error("%s: Y plane res %d not found\n",
+-                    __func__, buf->planes[0].res_handle);
++    if (buf->num_planes != 2) {
++        virgl_error("%s: encode source has %u planes; only NV12 is supported\n",
++                    __func__, buf->num_planes);
+         return -1;
+     }
+-    y_w = y_res->base.width0;
+-    y_h = y_res->base.height0;
+-    if (!y_w || !y_h)
+-        return -1;
+-
+-    y_size   = (size_t)y_w * y_h;
+-    uv_size  = y_size / 2;            /* 4:2:0 NV12: UV is half-height, 2BPP */
+-    nv12_size = y_size + uv_size;
+-
+-    nv12 = malloc(nv12_size);
+-    if (!nv12)
+-        return -1;
+-
+-    /* Drain any pre-existing GL errors so our post-read checks are valid. */
+-    while (glGetError() != GL_NO_ERROR) { }
+-
+-    /* Plane 0: Y. Read directly into nv12[0..y_size). */
+-    {
+-        struct vrend_video_plane *plane = &buf->planes[0];
+-        GLenum gl_target = y_res->target ? y_res->target : GL_TEXTURE_2D;
+-        GLenum err;
+-
+-        glPixelStorei(GL_PACK_ALIGNMENT, 1);
+-        glPixelStorei(GL_PACK_ROW_LENGTH, 0);
+-        glBindTexture(gl_target, y_res->gl_id);
+-        glGetTexImage(gl_target, 0, GL_RED, GL_UNSIGNED_BYTE, nv12);
+-        err = glGetError();
+-        if (err != GL_NO_ERROR) {
+-            virgl_warn("%s: Y glGetTexImage error 0x%x (target=0x%x w=%u h=%u "
+-                       "gl_id=%u)\n",
+-                       __func__, err, gl_target, y_w, y_h, y_res->gl_id);
+-            /* Keep going — partially read Y is still better than the
+-             * decode_tex fallback producing solid green. */
+-        }
+-        (void)plane;
+-    }
+-
+-    if (buf->num_planes >= 3) {
+-        /* I420/YV12 guest layout: planes 1 and 2 are single-channel U and V,
+-         * each half-resolution. Read into scratch, then interleave. */
+-        struct vrend_resource *u_res = vrend_renderer_ctx_res_lookup(
+-                buf->ctx->ctx, buf->planes[1].res_handle);
+-        struct vrend_resource *v_res = vrend_renderer_ctx_res_lookup(
+-                buf->ctx->ctx, buf->planes[2].res_handle);
+-        unsigned uv_w = y_w / 2;
+-        unsigned uv_h = y_h / 2;
+-        size_t plane_size = (size_t)uv_w * uv_h;
+-
+-        u_scratch = malloc(plane_size);
+-        v_scratch = malloc(plane_size);
+-        if (!u_scratch || !v_scratch || !u_res || !v_res) {
+-            virgl_error("%s: I420 chroma plane lookup/alloc failed\n",
+-                        __func__);
+-            goto out;
+-        }
+-
+-        GLenum u_target = u_res->target ? u_res->target : GL_TEXTURE_2D;
+-        GLenum v_target = v_res->target ? v_res->target : GL_TEXTURE_2D;
+-
+-        glPixelStorei(GL_PACK_ALIGNMENT, 1);
+-        glPixelStorei(GL_PACK_ROW_LENGTH, 0);
+-        glBindTexture(u_target, u_res->gl_id);
+-        glGetTexImage(u_target, 0, GL_RED, GL_UNSIGNED_BYTE, u_scratch);
+-        glBindTexture(v_target, v_res->gl_id);
+-        glGetTexImage(v_target, 0, GL_RED, GL_UNSIGNED_BYTE, v_scratch);
+-
+-        /* Interleave U and V byte-by-byte into the back of the NV12 blob. */
+-        {
+-            uint8_t *uv_dst = nv12 + y_size;
+-            size_t i;
+-            for (i = 0; i < plane_size; i++) {
+-                uv_dst[2 * i + 0] = u_scratch[i];
+-                uv_dst[2 * i + 1] = v_scratch[i];
+-            }
+-        }
+-    } else if (buf->num_planes == 2) {
+-        /* NV12 guest layout: plane 1 is already interleaved UV at half-res
+-         * with 2 bytes per pixel. GL_RG / R8G8 reads straight into the UV
+-         * section of the NV12 blob. */
+-        struct vrend_resource *uv_res = vrend_renderer_ctx_res_lookup(
+-                buf->ctx->ctx, buf->planes[1].res_handle);
+-        if (!uv_res) {
+-            virgl_error("%s: UV plane res %d not found\n",
+-                        __func__, buf->planes[1].res_handle);
+-            goto out;
++    for (unsigned i = 0; i < 2; i++) {
++        struct vrend_resource *res = vrend_renderer_ctx_res_lookup(
++                buf->ctx->ctx, buf->planes[i].res_handle);
++        if (!res) {
++            virgl_error("%s: plane %u res %d not found\n",
++                        __func__, i, buf->planes[i].res_handle);
++            return -1;
+         }
+-        GLenum uv_target = uv_res->target ? uv_res->target : GL_TEXTURE_2D;
+-
+-        glPixelStorei(GL_PACK_ALIGNMENT, 1);
+-        glPixelStorei(GL_PACK_ROW_LENGTH, 0);
+-        glBindTexture(uv_target, uv_res->gl_id);
+-        glGetTexImage(uv_target, 0, GL_RG, GL_UNSIGNED_BYTE,
+-                      nv12 + y_size);
+-    } else {
+-        /* Single-plane guest buffer — unexpected for NV12/I420 encode sources.
+-         * Leave the UV section of nv12 zeroed (black chroma) so at least the
+-         * luma makes it through. */
+-        memset(nv12 + y_size, 0x80, uv_size);
++        textures[i] = res->gl_id;
++        targets[i] = res->target ? res->target : GL_TEXTURE_2D;
++        widths[i] = res->base.width0;
++        heights[i] = res->base.height0;
+     }
+-
+-    glBindTexture(GL_TEXTURE_2D, 0);
+-
+-    if (virgl_video_buffer_cpu_writeback(buf->buffer, nv12,
+-                                         (uint32_t)nv12_size) != 0) {
+-        virgl_error("%s: backend writeback failed\n", __func__);
+-        goto out;
+-    }
+-
+-    ret = 0;
+-
+-out:
+-    free(y_scratch);
+-    free(uv_scratch);
+-    free(u_scratch);
+-    free(v_scratch);
+-    free(nv12);
+-    return ret;
++    return virgl_video_codec_encode_input_from_gl(codec, textures, targets,
++                                                  widths, heights);
+ }
+ #endif /* VREND_VIDEO_WIN32_CPU_UPLOAD */
+ 
+@@ -737,12 +609,12 @@ static void vrend_video_enocde_upload_picture(
+ {
+     struct vrend_video_buffer *buf = vrend_video_buffer(dmabuf->buf);
+ 
+-    (void)codec;
+-
+ #if VREND_VIDEO_WIN32_CPU_UPLOAD
+     (void)dmabuf;
+-    sync_video_buffer_to_cpu_slab(buf);
++    if (encode_input_from_gl(buf, codec) != 0)
++        virgl_error("%s: GPU encode input failed\n", __func__);
+ #else
++    (void)codec;
+     sync_video_buffer_to_dmabuf(buf, dmabuf);
+ #endif
+ }
+-- 
+2.56.1
+
