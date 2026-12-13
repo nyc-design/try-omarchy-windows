@@ -1,6 +1,8 @@
 // Gamer gate D3 probe: encode 120 NV12 frames that live only in D3D11 textures
 // through a Media Foundation hardware H.264 encoder, and write an Annex B stream.
-// Usage: mf_encode_probe.exe [output.h264] [width] [height] [fps]
+// Usage: mf_encode_probe.exe [output.h264] [width] [height] [fps] [source]
+// Environment: GAMER_CODEC=h264|hevc, GAMER_FRAMES=N (default 120), GAMER_MAX_INFLIGHT=N (default
+// unlimited; 1 matches the renderer's one-frame-at-a-time encode).
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <d3d11_4.h>
@@ -14,6 +16,7 @@
 #include <dbghelp.h>
 #include <wrl/client.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdint>
@@ -24,8 +27,15 @@
 
 using Microsoft::WRL::ComPtr;
 
-static const int kFrameCount = 120;
-static const int kForcedIdrFrame = 60;
+static int kFrameCount = 120;
+static int kForcedIdrFrame = 60;
+static bool use_hevc = false;
+
+// Returns the integer value of environment variable name, or fallback when it is unset.
+static int EnvInt(const char *name, int fallback) {
+    const char *value = std::getenv(name);
+    return value && *value ? std::atoi(value) : fallback;
+}
 
 #define CHECK(stage, expr)                                                         \
     do {                                                                           \
@@ -74,19 +84,20 @@ static ComPtr<IDXGIAdapter1> PickAdapter(DXGI_ADAPTER_DESC1 *chosen_desc) {
     return best;
 }
 
-// Returns the activation object of the first hardware H.264 encoder on the adapter with adapter_luid.
+// Returns the activation object of the first hardware H.264 or HEVC encoder (per use_hevc) on the
+// adapter with adapter_luid.
 static ComPtr<IMFActivate> FindHardwareEncoder(LUID adapter_luid) {
     ComPtr<IMFAttributes> enum_attributes;
     CHECK("MFCreateAttributes(enum)", MFCreateAttributes(&enum_attributes, 1));
     CHECK("SetBlob(ADAPTER_LUID)", enum_attributes->SetBlob(MFT_ENUM_ADAPTER_LUID,
                                                            (const UINT8 *)&adapter_luid, sizeof(adapter_luid)));
-    MFT_REGISTER_TYPE_INFO output_info = {MFMediaType_Video, MFVideoFormat_H264};
+    MFT_REGISTER_TYPE_INFO output_info = {MFMediaType_Video, use_hevc ? MFVideoFormat_HEVC : MFVideoFormat_H264};
     IMFActivate **activates = nullptr;
     UINT32 count = 0;
     CHECK("MFTEnum2", MFTEnum2(MFT_CATEGORY_VIDEO_ENCODER,
                                MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER, nullptr,
                                &output_info, enum_attributes.Get(), &activates, &count));
-    std::printf("hardware H.264 encoders on adapter: %u\n", count);
+    std::printf("hardware %s encoders on adapter: %u\n", use_hevc ? "HEVC" : "H.264", count);
     ComPtr<IMFActivate> first;
     for (UINT32 index = 0; index < count; ++index) {
         WCHAR *name = nullptr;
@@ -207,12 +218,12 @@ struct FrameSource {
     }
 };
 
-// Scans one Annex B access unit and returns the NAL unit types it contains.
+// Scans one Annex B access unit and returns the NAL unit types it contains (H.264 or HEVC per use_hevc).
 static std::vector<int> NalTypes(const BYTE *data, DWORD length) {
     std::vector<int> types;
     for (DWORD index = 0; index + 3 < length; ++index) {
         if (data[index] == 0 && data[index + 1] == 0 && data[index + 2] == 1) {
-            types.push_back(data[index + 3] & 0x1f);
+            types.push_back(use_hevc ? (data[index + 3] >> 1) & 0x3f : data[index + 3] & 0x1f);
             index += 3;
         }
     }
@@ -263,7 +274,13 @@ int main(int argc, char **argv) {
     UINT fps = argc > 4 ? (UINT)atoi(argv[4]) : 60;
     std::string source_name = argc > 5 ? argv[5] : "vp";
     bool use_gl = source_name != "vp";
-    std::printf("gamer mf_encode_probe %ux%u@%u source=%s -> %s\n", width, height, fps, source_name.c_str(),
+    const char *codec_name = std::getenv("GAMER_CODEC");
+    use_hevc = codec_name && std::string(codec_name) == "hevc";
+    kFrameCount = EnvInt("GAMER_FRAMES", 120);
+    kForcedIdrFrame = kFrameCount / 2;
+    int max_in_flight = EnvInt("GAMER_MAX_INFLIGHT", 0);
+    std::printf("gamer mf_encode_probe %ux%u@%u source=%s codec=%s frames=%d max_in_flight=%d -> %s\n", width,
+                height, fps, source_name.c_str(), use_hevc ? "hevc" : "h264", kFrameCount, max_in_flight,
                 output_path);
 
     CHECK("CoInitializeEx", CoInitializeEx(nullptr, COINIT_MULTITHREADED));
@@ -337,13 +354,14 @@ int main(int argc, char **argv) {
     ComPtr<IMFMediaType> output_type;
     CHECK("MFCreateMediaType(out)", MFCreateMediaType(&output_type));
     output_type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-    output_type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264);
+    output_type->SetGUID(MF_MT_SUBTYPE, use_hevc ? MFVideoFormat_HEVC : MFVideoFormat_H264);
     output_type->SetUINT32(MF_MT_AVG_BITRATE, 10000000);
     MFSetAttributeSize(output_type.Get(), MF_MT_FRAME_SIZE, width, height);
     MFSetAttributeRatio(output_type.Get(), MF_MT_FRAME_RATE, fps, 1);
     MFSetAttributeRatio(output_type.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
     output_type->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
-    output_type->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Main);
+    output_type->SetUINT32(MF_MT_MPEG2_PROFILE,
+                           use_hevc ? (UINT32)eAVEncH265VProfile_Main_420_8 : (UINT32)eAVEncH264VProfile_Main);
     CHECK("SetOutputType", encoder->SetOutputType(output_stream_id, output_type.Get(), 0));
 
     ComPtr<IMFMediaType> input_type;
@@ -391,28 +409,25 @@ int main(int argc, char **argv) {
 
     const LONGLONG frame_duration = 10000000LL / fps;
     int frames_submitted = 0, samples_received = 0;
+    // Input requests from the encoder that are not answered yet. They are held back while
+    // max_in_flight frames are already inside the encoder.
+    int pending_input_requests = 0;
     size_t bytes_written = 0;
     bool drain_sent = false, drained = false;
     std::vector<int> idr_samples;
+    std::vector<std::chrono::steady_clock::time_point> submit_times(kFrameCount);
+    std::vector<double> latencies_ms;
     auto start_time = std::chrono::steady_clock::now();
-    auto deadline = start_time + std::chrono::seconds(30);
+    auto deadline = start_time + std::chrono::seconds(30 + kFrameCount / 30);
 
     while (!drained) {
         if (std::chrono::steady_clock::now() > deadline) {
             std::printf("FAIL stage=timeout submitted=%d received=%d\n", frames_submitted, samples_received);
             return 1;
         }
-        ComPtr<IMFMediaEvent> event;
-        HRESULT event_hr = events->GetEvent(MF_EVENT_FLAG_NO_WAIT, &event);
-        if (event_hr == MF_E_NO_EVENTS_AVAILABLE) {
-            Sleep(1);
-            continue;
-        }
-        CHECK("GetEvent", event_hr);
-        MediaEventType event_type = MEUnknown;
-        event->GetType(&event_type);
-
-        if (event_type == METransformNeedInput) {
+        bool may_submit = max_in_flight <= 0 || frames_submitted - samples_received < max_in_flight;
+        if (pending_input_requests > 0 && may_submit) {
+            --pending_input_requests;
             if (frames_submitted < kFrameCount) {
                 if (frames_submitted == kForcedIdrFrame)
                     SetCodecValue(codec_api.Get(), CODECAPI_AVEncVideoForceKeyFrame, "ForceKeyFrame", 1);
@@ -430,12 +445,27 @@ int main(int argc, char **argv) {
                 sample->AddBuffer(buffer.Get());
                 sample->SetSampleTime(frames_submitted * frame_duration);
                 sample->SetSampleDuration(frame_duration);
+                submit_times[frames_submitted] = std::chrono::steady_clock::now();
                 CHECK("ProcessInput", encoder->ProcessInput(input_stream_id, sample.Get(), 0));
                 ++frames_submitted;
             } else if (!drain_sent) {
                 CHECK("COMMAND_DRAIN", encoder->ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0));
                 drain_sent = true;
             }
+            continue;
+        }
+        ComPtr<IMFMediaEvent> event;
+        HRESULT event_hr = events->GetEvent(MF_EVENT_FLAG_NO_WAIT, &event);
+        if (event_hr == MF_E_NO_EVENTS_AVAILABLE) {
+            Sleep(1);
+            continue;
+        }
+        CHECK("GetEvent", event_hr);
+        MediaEventType event_type = MEUnknown;
+        event->GetType(&event_type);
+
+        if (event_type == METransformNeedInput) {
+            ++pending_input_requests;
         } else if (event_type == METransformHaveOutput) {
             MFT_OUTPUT_DATA_BUFFER output = {};
             output.dwStreamID = output_stream_id;
@@ -468,9 +498,13 @@ int main(int argc, char **argv) {
                 bytes_written += length;
                 std::vector<int> types = NalTypes(data, length);
                 bool has_idr = false;
-                for (int type : types) has_idr |= type == 5;
+                for (int type : types) has_idr |= use_hevc ? (type == 19 || type == 20) : type == 5;
                 if (has_idr) idr_samples.push_back(samples_received);
                 contiguous->Unlock();
+                if (samples_received < frames_submitted)
+                    latencies_ms.push_back(std::chrono::duration<double, std::milli>(
+                                               std::chrono::steady_clock::now() - submit_times[samples_received])
+                                               .count());
                 ++samples_received;
                 if (!encoder_provides_samples) own_sample.Reset();
                 else output.pSample->Release();
@@ -489,6 +523,11 @@ int main(int argc, char **argv) {
 
     std::printf("submitted=%d samples=%d bytes=%zu seconds=%.3f fps=%.1f\n", frames_submitted, samples_received,
                 bytes_written, seconds, frames_submitted / seconds);
+    if (!latencies_ms.empty()) {
+        std::sort(latencies_ms.begin(), latencies_ms.end());
+        std::printf("submit-to-output ms: p50=%.2f p95=%.2f max=%.2f\n", latencies_ms[latencies_ms.size() / 2],
+                    latencies_ms[latencies_ms.size() * 95 / 100], latencies_ms.back());
+    }
     if (use_gl)
         std::printf("per-frame ms: gl_render_copy_sync=%.3f d3d_plane_draw=%.3f\n",
                     1000 * gl_source.gl_seconds / frames_submitted, 1000 * gl_source.d3d_seconds / frames_submitted);
