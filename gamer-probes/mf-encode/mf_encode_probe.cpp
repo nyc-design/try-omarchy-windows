@@ -219,12 +219,13 @@ static std::vector<int> NalTypes(const BYTE *data, DWORD length) {
     return types;
 }
 
-// Writes probe-crash.dmp on the first access violation in any thread, because AMD's GL driver
-// replaces the unhandled-exception filter. The search continues so the process still dies.
+// Logs every access violation in any thread and rewrites probe-crash.dmp each time, so the dump
+// on disk is the fatal one. AMD's GL driver catches some of its own faults, and it replaces the
+// unhandled-exception filter, so a vectored handler is the only reliable hook.
 static LONG WINAPI ReportCrash(EXCEPTION_POINTERS *info) {
-    static volatile LONG already_written = 0;
+    static volatile LONG reports = 0;
     if (info->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION ||
-        InterlockedExchange(&already_written, 1))
+        InterlockedIncrement(&reports) > 30)
         return EXCEPTION_CONTINUE_SEARCH;
     void *address = info->ExceptionRecord->ExceptionAddress;
     HMODULE module = nullptr;
