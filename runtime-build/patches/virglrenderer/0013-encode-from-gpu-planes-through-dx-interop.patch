@@ -1,4 +1,4 @@
-From f794cd19864a417cc0b96a7953c40c8030283064 Mon Sep 17 00:00:00 2001
+From 2bed5f66a00db9dd0f30876c82a30c978e68b55c Mon Sep 17 00:00:00 2001
 From: nyc-design <neil@tapiavala.com>
 Date: Sun, 13 Dec 2026 07:56:19 +0000
 Subject: [PATCH] video: encode from GPU planes through WGL_NV_DX_interop2 and
@@ -217,7 +217,7 @@ index 7f89242..7bf7a32 100644
       * wants num_coded_bufs + coded_bufs + coded_sizes arrays; we publish a
 diff --git a/src/vrend/virgl_video_win32_gpu_input.h b/src/vrend/virgl_video_win32_gpu_input.h
 new file mode 100644
-index 0000000..882b911
+index 0000000..4c5a273
 --- /dev/null
 +++ b/src/vrend/virgl_video_win32_gpu_input.h
 @@ -0,0 +1,635 @@
@@ -338,25 +338,25 @@ index 0000000..882b911
 +                    "is not loaded\n");
 +        return false;
 +    }
-+    get_proc = (gamer_pfn_wglGetProcAddress)(void *)GetProcAddress(opengl, "wglGetProcAddress");
-+    g_gpu_input.wglGetCurrentContext = (gamer_pfn_wglGetCurrentContext)(void *)
++    get_proc = (gamer_pfn_wglGetProcAddress)GetProcAddress(opengl, "wglGetProcAddress");
++    g_gpu_input.wglGetCurrentContext = (gamer_pfn_wglGetCurrentContext)
 +        GetProcAddress(opengl, "wglGetCurrentContext");
-+    g_gpu_input.glGenTextures = (gamer_pfn_glGenTextures)(void *)GetProcAddress(opengl, "glGenTextures");
-+    g_gpu_input.glDeleteTextures = (gamer_pfn_glDeleteTextures)(void *)GetProcAddress(opengl, "glDeleteTextures");
-+    g_gpu_input.glGetError = (gamer_pfn_glGetError)(void *)GetProcAddress(opengl, "glGetError");
++    g_gpu_input.glGenTextures = (gamer_pfn_glGenTextures)GetProcAddress(opengl, "glGenTextures");
++    g_gpu_input.glDeleteTextures = (gamer_pfn_glDeleteTextures)GetProcAddress(opengl, "glDeleteTextures");
++    g_gpu_input.glGetError = (gamer_pfn_glGetError)GetProcAddress(opengl, "glGetError");
 +    if (!get_proc || !g_gpu_input.wglGetCurrentContext ||
 +        !g_gpu_input.wglGetCurrentContext()) {
 +        virgl_error("virgl_video_win32: encode input needs a current WGL "
 +                    "context on the renderer thread\n");
 +        return false;
 +    }
-+    g_gpu_input.wglDXOpenDeviceNV = (gamer_pfn_wglDXOpenDeviceNV)(void *)get_proc("wglDXOpenDeviceNV");
-+    g_gpu_input.wglDXCloseDeviceNV = (gamer_pfn_wglDXCloseDeviceNV)(void *)get_proc("wglDXCloseDeviceNV");
-+    g_gpu_input.wglDXRegisterObjectNV = (gamer_pfn_wglDXRegisterObjectNV)(void *)get_proc("wglDXRegisterObjectNV");
-+    g_gpu_input.wglDXUnregisterObjectNV = (gamer_pfn_wglDXUnregisterObjectNV)(void *)get_proc("wglDXUnregisterObjectNV");
-+    g_gpu_input.wglDXLockObjectsNV = (gamer_pfn_wglDXLockObjectsNV)(void *)get_proc("wglDXLockObjectsNV");
-+    g_gpu_input.wglDXUnlockObjectsNV = (gamer_pfn_wglDXLockObjectsNV)(void *)get_proc("wglDXUnlockObjectsNV");
-+    g_gpu_input.glCopyImageSubData = (gamer_pfn_glCopyImageSubData)(void *)get_proc("glCopyImageSubData");
++    g_gpu_input.wglDXOpenDeviceNV = (gamer_pfn_wglDXOpenDeviceNV)get_proc("wglDXOpenDeviceNV");
++    g_gpu_input.wglDXCloseDeviceNV = (gamer_pfn_wglDXCloseDeviceNV)get_proc("wglDXCloseDeviceNV");
++    g_gpu_input.wglDXRegisterObjectNV = (gamer_pfn_wglDXRegisterObjectNV)get_proc("wglDXRegisterObjectNV");
++    g_gpu_input.wglDXUnregisterObjectNV = (gamer_pfn_wglDXUnregisterObjectNV)get_proc("wglDXUnregisterObjectNV");
++    g_gpu_input.wglDXLockObjectsNV = (gamer_pfn_wglDXLockObjectsNV)get_proc("wglDXLockObjectsNV");
++    g_gpu_input.wglDXUnlockObjectsNV = (gamer_pfn_wglDXLockObjectsNV)get_proc("wglDXUnlockObjectsNV");
++    g_gpu_input.glCopyImageSubData = (gamer_pfn_glCopyImageSubData)get_proc("glCopyImageSubData");
 +    if (!g_gpu_input.wglDXOpenDeviceNV || !g_gpu_input.wglDXRegisterObjectNV ||
 +        !g_gpu_input.wglDXLockObjectsNV || !g_gpu_input.wglDXUnlockObjectsNV ||
 +        !g_gpu_input.glCopyImageSubData || !g_gpu_input.glGenTextures ||
@@ -367,7 +367,7 @@ index 0000000..882b911
 +    }
 +
 +    compiler = LoadLibraryA("d3dcompiler_47.dll");
-+    compile = compiler ? (gamer_pfn_D3DCompile)(void *)GetProcAddress(compiler, "D3DCompile") : NULL;
++    compile = compiler ? (gamer_pfn_D3DCompile)GetProcAddress(compiler, "D3DCompile") : NULL;
 +    if (!compile) {
 +        virgl_error("virgl_video_win32: d3dcompiler_47.dll not available\n");
 +        return false;
@@ -398,7 +398,7 @@ index 0000000..882b911
 +        /* Interop needs GL and D3D11 on the same adapter; log both LUIDs. */
 +        typedef void (APIENTRY *gamer_pfn_glGetUnsignedBytevEXT)(GLenum, GLubyte *);
 +        gamer_pfn_glGetUnsignedBytevEXT get_bytes =
-+            (gamer_pfn_glGetUnsignedBytevEXT)(void *)get_proc("glGetUnsignedBytevEXT");
++            (gamer_pfn_glGetUnsignedBytevEXT)get_proc("glGetUnsignedBytevEXT");
 +        IDXGIDevice *dxgi_device = NULL;
 +        IDXGIAdapter *adapter = NULL;
 +        DXGI_ADAPTER_DESC desc;

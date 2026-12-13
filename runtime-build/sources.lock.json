@@ -206,7 +206,7 @@
       },
       {
         "file": "patches/virglrenderer/0013-encode-from-gpu-planes-through-dx-interop.patch",
-        "sha256": "a7363f6d8fdd86928d65c8a4709f1e9f93e94e90066b45b9277b8fc2c9e90617"
+        "sha256": "1fc79b9c10555489392126183689d9fb2b591e68a983ebc6319813ff28d28009"
       }
     ]
   }
