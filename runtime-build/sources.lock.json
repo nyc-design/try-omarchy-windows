@@ -221,16 +221,8 @@
         "sha256": "b6de55b1dc44bf6460852a75fdad9a7f8bdc2f2ba07dd57421fb925e0a4ba8c8"
       },
       {
-        "file": "patches/virglrenderer/0017-test-switch-for-mf-low-latency.patch",
-        "sha256": "c296e162f09475241d3bc0f715fdf927d2e8a352cdc1972a7ddecc66ab48c8fb"
-      },
-      {
-        "file": "patches/virglrenderer/0018-test-aid-main-thread-time-per-context.patch",
-        "sha256": "894e01958f94957150d50a811bb1f11d993e659fa12515bd72a16c1cd8d6f45b"
-      },
-      {
-        "file": "patches/virglrenderer/0019-test-aid-fence-time-per-context.patch",
-        "sha256": "edc817116e834e30ee04894ff0860ca87f08e6be5b0fa00292c4a94ecb5844f8"
+        "file": "patches/virglrenderer/0017-low-latency-off-where-the-encoder-overlaps.patch",
+        "sha256": "9b32c6ed108040bca9ba01faa415be81b8b0c6ac29786686954f7e4f540a3fb8"
       }
     ]
   }

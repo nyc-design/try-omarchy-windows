@@ -1,0 +1,207 @@
+From 410d2e72fe3225c8d500a9389c929f0542a73de9 Mon Sep 17 00:00:00 2001
+From: nyc-design <neil@tapiavala.com>
+Date: Mon, 14 Dec 2026 03:32:09 +0000
+Subject: [PATCH] video: turn Media Foundation's low-latency mode off where the
+ encoder then overlaps frames
+
+With MF_LOW_LATENCY set, AMD's HEVC MFT asks for the next frame only after
+the previous one is out, which holds a 2400x1504 stream to about 108 fps.
+With the mode off it encodes two frames at once and reaches 165 fps. Other
+drivers may buffer frames with the mode off, so each output format is tested
+once per process on a second MFT: a key frame and the frame after it must
+each come out without further input, and the MFT must ask for and take a
+frame while the previous one is still encoding. Otherwise the mode stays on.
+---
+ src/vrend/virgl_video_win32.c           |   9 +-
+ src/vrend/virgl_video_win32_gpu_input.h | 137 ++++++++++++++++++++++++
+ 2 files changed, 145 insertions(+), 1 deletion(-)
+
+diff --git a/src/vrend/virgl_video_win32.c b/src/vrend/virgl_video_win32.c
+index fa9bb75..01f4a0c 100644
+--- a/src/vrend/virgl_video_win32.c
++++ b/src/vrend/virgl_video_win32.c
+@@ -348,6 +348,10 @@ struct virgl_video_codec {
+     ICodecAPI                *codec_api;
+     bool                      encoder_async;
+     unsigned                  encoder_need_input;
++    /* Gamer: run with Media Foundation's low-latency mode off, because
++     * gamer_encoder_overlaps() found this encoder then takes a second frame
++     * while the first is still encoding. */
++    bool                      encoder_overlap;
+ 
+     /* Gamer: asynchronous encode (gamer_encode_* in
+      * virgl_video_win32_gpu_input.h). encode_in_flight counts this codec's frames that are queued or inside
+@@ -4122,7 +4126,8 @@ static HRESULT encoder_set_types(struct virgl_video_codec *codec)
+      * Any failure here is non-fatal — the attribute is a hint. */
+     if (SUCCEEDED(IMFTransform_GetAttributes(codec->encoder_mft,
+                                              &mft_attrs)) && mft_attrs) {
+-        IMFAttributes_SetUINT32(mft_attrs, &VIRGL_MF_LOW_LATENCY, 1);
++        IMFAttributes_SetUINT32(mft_attrs, &VIRGL_MF_LOW_LATENCY,
++                                !codec->encoder_overlap);
+         IMFAttributes_Release(mft_attrs);
+     }
+ 
+@@ -4529,6 +4534,8 @@ static int encoder_create_mft(struct virgl_video_codec *codec,
+     if (FAILED(hr))
+         return -1;
+ 
++    codec->encoder_overlap = gamer_encoder_overlaps(&codec->encoder_output_guid,
++                                                    args->width, args->height);
+     hr = find_hw_encoder_mft(&codec->encoder_output_guid, &codec->encoder_mft);
+     if (FAILED(hr) || !codec->encoder_mft) {
+         virgl_error("virgl_video_win32: no hardware MFT for profile %d "
+diff --git a/src/vrend/virgl_video_win32_gpu_input.h b/src/vrend/virgl_video_win32_gpu_input.h
+index 0979e1c..99d3066 100644
+--- a/src/vrend/virgl_video_win32_gpu_input.h
++++ b/src/vrend/virgl_video_win32_gpu_input.h
+@@ -1110,6 +1110,11 @@ static HRESULT gamer_encoder_prepare(struct virgl_video_codec *codec)
+         gamer_codec_api_set(codec, &gamer_CODECAPI_AVEncCommonRateControlMode,
+                             eAVEncCommonRateControlMode_CBR);
+         gamer_codec_api_set(codec, &gamer_CODECAPI_AVEncMPVDefaultBPictureCount, 0);
++        /* CODECAPI_AVLowLatencyMode has the MF_LOW_LATENCY attribute's GUID.
++         * AMD's MFT honours the mode here, not as the attribute that
++         * encoder_set_types() sets. */
++        if (codec->encoder_overlap)
++            gamer_codec_api_set(codec, &VIRGL_MF_LOW_LATENCY, 0);
+     }
+     return S_OK;
+ }
+@@ -1130,3 +1135,135 @@ static void gamer_encoder_release(struct virgl_video_codec *codec)
+     codec->encoder_async = false;
+     codec->encoder_need_input = 0;
+ }
++
++static void encoder_destroy_mft(struct virgl_video_codec *codec);
++
++#define GAMER_QUALIFY_TIMEOUT_MS 2000
++
++/* Gives probe's MFT frame number frame, once the MFT has asked for input and
++ * before deadline (GetTickCount64). */
++static HRESULT gamer_qualify_feed(struct virgl_video_codec *probe, unsigned frame,
++                                  ULONGLONG deadline)
++{
++    IMFSample *sample = NULL;
++    HRESULT hr = S_OK;
++
++    while (SUCCEEDED(hr) && probe->encoder_need_input == 0)
++        hr = gamer_pump_event(probe, deadline, NULL, NULL);
++    if (FAILED(hr))
++        return hr;
++    probe->encode_input = probe->nv12_ring[frame % 4];
++    probe->encoder_frame_count = frame;
++    hr = gamer_build_gpu_sample(probe, &sample);
++    if (FAILED(hr))
++        return hr;
++    if (frame == 0)
++        IMFSample_SetUINT32(sample, &MFSampleExtension_CleanPoint, 1);
++    hr = IMFTransform_ProcessInput(probe->encoder_mft, 0, sample, 0);
++    IMFSample_Release(sample);
++    if (SUCCEEDED(hr))
++        probe->encoder_need_input--;
++    return hr;
++}
++
++/* Waits until probe's MFT has delivered count more coded frames. */
++static HRESULT gamer_qualify_collect(struct virgl_video_codec *probe,
++                                     unsigned count, ULONGLONG deadline)
++{
++    HRESULT hr = S_OK;
++
++    while (SUCCEEDED(hr) && count) {
++        bool got_output = false;
++        hr = gamer_pump_event(probe, deadline, &got_output, NULL);
++        if (got_output)
++            count--;
++    }
++    return hr;
++}
++
++/* Runs the test of gamer_encoder_overlaps() on probe, an encoder that is
++ * streaming with low-latency mode off. */
++static bool gamer_qualify_run(struct virgl_video_codec *probe)
++{
++    ULONGLONG deadline = GetTickCount64() + GAMER_QUALIFY_TIMEOUT_MS;
++
++    /* A key frame and the frame after it must each come out without another
++     * frame going in. An encoder that holds frames back for look-ahead or
++     * reordering fails here; it would add latency to every frame. */
++    for (unsigned frame = 0; frame < 2; frame++) {
++        if (FAILED(gamer_qualify_feed(probe, frame, deadline)) ||
++            FAILED(gamer_qualify_collect(probe, 1, deadline)))
++            return false;
++    }
++    /* The MFT must ask for frame 3 before frame 2 is out, and take it. */
++    if (FAILED(gamer_qualify_feed(probe, 2, deadline)))
++        return false;
++    while (probe->encoder_need_input == 0) {
++        bool got_output = false;
++        if (FAILED(gamer_pump_event(probe, deadline, &got_output, NULL)) || got_output)
++            return false;
++    }
++    return SUCCEEDED(gamer_qualify_feed(probe, 3, deadline)) &&
++           SUCCEEDED(gamer_qualify_collect(probe, 2, deadline));
++}
++
++/*
++ * Whether the hardware encoder for output_guid should run with Media
++ * Foundation's low-latency mode off. With the mode on, AMD's MFT asks for the
++ * next frame only after the previous one is out, which caps a 2400x1504 HEVC
++ * stream near 108 fps; with it off, two frames encode at once (165 fps). Other
++ * drivers may instead buffer frames with the mode off, so the answer comes
++ * from a test: a second MFT, created here with the mode off and destroyed
++ * again, encodes four blank frames of width x height. The result is kept per
++ * output format for the life of the process. Any failure answers false, which
++ * leaves low-latency mode on.
++ */
++static bool gamer_encoder_overlaps(const GUID *output_guid, unsigned width,
++                                   unsigned height)
++{
++    /* Per output format (H.264, HEVC): 0 not tested, 1 false, 2 true. */
++    static int results[2];
++    int *result = &results[IsEqualGUID(output_guid, &MFVideoFormat_H264) ? 0 : 1];
++    struct virgl_video_codec *probe;
++    bool overlaps = false;
++
++    if (*result)
++        return *result == 2;
++    *result = 1;
++    probe = calloc(1, sizeof(*probe));
++    /* encoder_destroy_mft() gives back one Media Foundation reference. */
++    if (!probe || FAILED(virgl_video_mf_acquire())) {
++        free(probe);
++        return false;
++    }
++    probe->encoder_output_guid = *output_guid;
++    probe->encoder_width = width;
++    probe->encoder_height = height;
++    probe->encoder_bitrate = 8 * 1000 * 1000;
++    probe->encoder_overlap = true;
++    if (FAILED(find_hw_encoder_mft(output_guid, &probe->encoder_mft)) ||
++        !probe->encoder_mft) {
++        virgl_video_mf_release();
++        free(probe);
++        return false;
++    }
++    if (SUCCEEDED(gamer_encoder_prepare(probe)) && probe->encoder_async &&
++        SUCCEEDED(encoder_set_types(probe)) &&
++        SUCCEEDED(encoder_start_streaming(probe))) {
++        overlaps = true;
++        for (unsigned slot = 0; slot < 4; slot++) {
++            probe->nv12_ring[slot] = gamer_create_texture(width, height,
++                    DXGI_FORMAT_NV12, D3D11_BIND_RENDER_TARGET);
++            if (!probe->nv12_ring[slot])
++                overlaps = false;
++        }
++        overlaps = overlaps && gamer_qualify_run(probe);
++    }
++    encoder_destroy_mft(probe);
++    free(probe);
++    *result = overlaps ? 2 : 1;
++    virgl_info("virgl_video_win32: encoder %s a second frame while the first "
++               "encodes; low-latency mode %s\n", overlaps ? "takes" : "does not take",
++               overlaps ? "off" : "on");
++    return overlaps;
++}
+-- 
+2.56.1
+
