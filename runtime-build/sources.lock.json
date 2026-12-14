@@ -145,6 +145,10 @@
       {
         "file": "patches/qemu/0034-show-the-guest-unscaled-in-a-grown-full-screen-window.patch",
         "sha256": "9f445bae8dffe5045d4c9a558d9a561049e9270639cc834f542a2c371589a095"
+      },
+      {
+        "file": "patches/qemu/0035-keep-ring-fences-from-retiring-shared-timeline-fences.patch",
+        "sha256": "dc868c18a92edfaf9f6c98833f2a2b60465c1451b6fe75fe59241fb76ccae6fb"
       }
     ]
   },

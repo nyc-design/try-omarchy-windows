@@ -1,0 +1,17 @@
+diff --git a/hw/display/virtio-gpu-virgl.c b/hw/display/virtio-gpu-virgl.c
+index fa79d9b..8d75cd1 100644
+--- a/hw/display/virtio-gpu-virgl.c
++++ b/hw/display/virtio-gpu-virgl.c
+@@ -1269,6 +1269,12 @@ static void virtio_gpu_virgl_async_fence_bh(void *opaque)
+                 if (cmd->cmd_hdr.ctx_id != f->ctx_id) {
+                     continue;
+                 }
++            } else if (f->ring_idx != UINT32_MAX) {
++                /*
++                 * A fence of a context's ring says nothing about the shared
++                 * timeline, although both take ids from one guest counter.
++                 */
++                continue;
+             }
+             virtio_gpu_ctrl_response_nodata(g, cmd, VIRTIO_GPU_RESP_OK_NODATA);
+             QTAILQ_REMOVE(&g->fenceq, cmd, next);
