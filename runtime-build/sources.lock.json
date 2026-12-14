@@ -223,6 +223,10 @@
       {
         "file": "patches/virglrenderer/0017-test-switch-for-mf-low-latency.patch",
         "sha256": "c296e162f09475241d3bc0f715fdf927d2e8a352cdc1972a7ddecc66ab48c8fb"
+      },
+      {
+        "file": "patches/virglrenderer/0018-test-aid-main-thread-time-per-context.patch",
+        "sha256": "894e01958f94957150d50a811bb1f11d993e659fa12515bd72a16c1cd8d6f45b"
       }
     ]
   }
