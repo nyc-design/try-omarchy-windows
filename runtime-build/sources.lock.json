@@ -219,6 +219,10 @@
       {
         "file": "patches/virglrenderer/0016-retire-encode-fences-on-the-context-ring.patch",
         "sha256": "b6de55b1dc44bf6460852a75fdad9a7f8bdc2f2ba07dd57421fb925e0a4ba8c8"
+      },
+      {
+        "file": "patches/virglrenderer/0017-test-switch-for-mf-low-latency.patch",
+        "sha256": "c4e07b1e4aa94f07fd2ddc1b10d5d413e7ed3b9908a4a1d7129a568cb482605b"
       }
     ]
   }
