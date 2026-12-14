@@ -215,6 +215,10 @@
       {
         "file": "patches/virglrenderer/0015-finish-encodes-beside-the-main-loop.patch",
         "sha256": "ef3733e9ec99fd9dc7cbcb101b39176af1f32ea7205968bac6c200977f04f07d"
+      },
+      {
+        "file": "patches/virglrenderer/0016-retire-encode-fences-on-the-context-ring.patch",
+        "sha256": "b6de55b1dc44bf6460852a75fdad9a7f8bdc2f2ba07dd57421fb925e0a4ba8c8"
       }
     ]
   }

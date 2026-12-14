@@ -1,0 +1,120 @@
+From 81779e1299b749b459a62f2a200b236921a22910 Mon Sep 17 00:00:00 2001
+From: nyc-design <neil@tapiavala.com>
+Date: Mon, 14 Dec 2026 00:29:49 +0000
+Subject: [PATCH] video: retire encode fences on the context's own ring
+
+A guest whose video driver submits each encode on its context's fence ring
+(Gamer's Mesa patch) gets that fence back when the encoded frame is in its
+buffers. Once a guest has done so, fences on the shared timeline no longer
+wait for the encode in flight, so the compositor's, the game's and the
+colour conversion's fences signal as soon as their rendering is done.
+A guest without the ring keeps the old behaviour.
+---
+ src/vrend/vrend_renderer.c | 51 +++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 50 insertions(+), 1 deletion(-)
+
+diff --git a/src/vrend/vrend_renderer.c b/src/vrend/vrend_renderer.c
+index 2d73d2f..37b40b9 100644
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -7437,11 +7437,15 @@ static void free_fence_locked(struct vrend_fence *fence)
+    free(fence);
+ }
+ 
++static void video_ring_fences_free(const struct vrend_context *ctx);
++
+ static void vrend_free_fences(void)
+ {
+    /* this is called after vrend_free_sync_thread */
+    assert(!vrend_state.sync_thread);
+ 
++   video_ring_fences_free(NULL);
++
+    list_for_each_entry_safe(struct vrend_fence, fence, &vrend_state.fence_list, fences)
+       free_fence_locked(fence);
+    list_for_each_entry_safe(struct vrend_fence, fence, &vrend_state.fence_wait_list, fences)
+@@ -7450,6 +7454,7 @@ static void vrend_free_fences(void)
+ 
+ static void vrend_free_fences_for_context(struct vrend_context *ctx)
+ {
++   video_ring_fences_free(ctx);
+    if (vrend_state.sync_thread) {
+       mtx_lock(&vrend_state.fence_mutex);
+       list_for_each_entry_safe(struct vrend_fence, fence, &vrend_state.fence_list, fences) {
+@@ -7496,6 +7501,38 @@ static bool do_wait(struct vrend_fence *fence, bool can_block)
+ static void vrend_renderer_check_queries(void);
+ 
+ #if defined(ENABLE_VIDEO) && VREND_VIDEO_ASYNC_ENCODE
++/* Gamer: fences that a guest submitted on a context's own fence ring. The
++ * guest's video driver puts each encode there, so these wait for the encoded
++ * frame and nothing else, and no other fence has to wait for an encode.
++ * Main thread only. */
++static struct list_head video_ring_fences = { &video_ring_fences, &video_ring_fences };
++/* Set once a guest uses the ring. Until then every fence waits for the encode
++ * in flight, which a guest driver without the ring relies on. */
++static bool video_ring_seen;
++
++static void video_ring_fences_retire(void)
++{
++   list_for_each_entry_safe(struct vrend_fence, fence, &video_ring_fences, fences) {
++      if (!vrend_video_encode_done(fence->video_seq))
++         break;
++      list_del(&fence->fences);
++      fence->ctx->fence_retire(fence->fence_id, fence->ctx->fence_retire_data);
++      free(fence);
++   }
++}
++
++static void video_ring_fences_free(const struct vrend_context *ctx)
++{
++   list_for_each_entry_safe(struct vrend_fence, fence, &video_ring_fences, fences) {
++      if (ctx && fence->ctx != ctx)
++         continue;
++      list_del(&fence->fences);
++      free(fence);
++   }
++   if (!ctx)
++      video_ring_seen = false;
++}
++
+ /* Gamer, after OmacVM: the Windows encoder finishes frames beside QEMU's
+  * main loop. A fence made after a frame was queued waits for its result. */
+ static bool fence_video_ready(const struct vrend_fence *fence)
+@@ -7520,6 +7557,8 @@ static void fence_wait_video(const struct vrend_fence *fence)
+ #else
+ static bool fence_video_ready(UNUSED const struct vrend_fence *fence) { return true; }
+ static void fence_wait_video(UNUSED const struct vrend_fence *fence) { }
++static void video_ring_fences_retire(void) { }
++static void video_ring_fences_free(UNUSED const struct vrend_context *ctx) { }
+ #endif
+ 
+ /* Gamer: an encoded frame is out of the encoder (any thread). With polled
+@@ -7537,6 +7576,7 @@ void vrend_renderer_poll(void) {
+ #if defined(ENABLE_VIDEO) && VREND_VIDEO_ASYNC_ENCODE
+    vrend_video_poll();
+ #endif
++   video_ring_fences_retire();
+    if (vrend_state.use_async_fence_cb) {
+       flush_eventfd(vrend_state.eventfd);
+       mtx_lock(&vrend_state.poll_mutex);
+@@ -11715,7 +11755,16 @@ int vrend_renderer_create_fence(struct vrend_context *ctx,
+    fence->flags = flags;
+    fence->fence_id = fence_id;
+ #if defined(ENABLE_VIDEO) && VREND_VIDEO_ASYNC_ENCODE
+-   fence->video_seq = vrend_video_encode_seq();
++   if (ctx != vrend_state.ctx0) {
++      /* A fence on the context's own ring: the guest's encode. It needs no GL
++       * sync object, because it waits for the encoder and not for rendering. */
++      video_ring_seen = true;
++      fence->video_seq = vrend_video_encode_seq();
++      fence->glsyncobj = NULL;
++      list_addtail(&fence->fences, &video_ring_fences);
++      return 0;
++   }
++   fence->video_seq = video_ring_seen ? 0 : vrend_video_encode_seq();
+ #else
+    fence->video_seq = 0;
+ #endif
+-- 
+2.56.1
+
