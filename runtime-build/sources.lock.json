@@ -227,6 +227,10 @@
       {
         "file": "patches/virglrenderer/0018-test-aid-main-thread-time-per-context.patch",
         "sha256": "894e01958f94957150d50a811bb1f11d993e659fa12515bd72a16c1cd8d6f45b"
+      },
+      {
+        "file": "patches/virglrenderer/0019-test-aid-fence-time-per-context.patch",
+        "sha256": "c7c612737bcf0244730ec8ea45aa69a0ce3f39c37ace2c3b64ae5956dd16c61e"
       }
     ]
   }
