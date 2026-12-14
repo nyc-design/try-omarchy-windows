@@ -1,4 +1,4 @@
-From ad468c5a826bae7f2e9e51243c7ef01b2f921cc9 Mon Sep 17 00:00:00 2001
+From 75dfce7295a5321063b9774c9849343a09643199 Mon Sep 17 00:00:00 2001
 From: nyc-design <neil@tapiavala.com>
 Date: Mon, 14 Dec 2026 01:46:40 +0000
 Subject: [PATCH] Gamer test aid: how long fences on the shared timeline take,
@@ -8,16 +8,16 @@ With GAMER_MAIN_STATS=1 the two-second report also says, for each guest context,
 how long its fences took from the request to the retire, and how often a check
 found a later fence done behind an unfinished one.
 ---
- src/virglrenderer.c        | 63 +++++++++++++++++++++++++++++++++++++-
- src/vrend/vrend_renderer.c | 26 ++++++++++++++++
+ src/virglrenderer.c        | 65 ++++++++++++++++++++++++++++++++++++++
+ src/vrend/vrend_renderer.c | 26 +++++++++++++++
  src/vrend/vrend_renderer.h |  1 +
- 3 files changed, 89 insertions(+), 1 deletion(-)
+ 3 files changed, 92 insertions(+)
 
 diff --git a/src/virglrenderer.c b/src/virglrenderer.c
-index 44400de..3b4562b 100644
+index 44400de..d70ec7a 100644
 --- a/src/virglrenderer.c
 +++ b/src/virglrenderer.c
-@@ -74,6 +74,10 @@ static struct {
+@@ -74,6 +74,11 @@ static struct {
     double ms[GAMER_STAT_CONTEXTS], max_ms[GAMER_STAT_CONTEXTS];
     unsigned poll_calls;
     double poll_ms, poll_max_ms;
@@ -25,10 +25,19 @@ index 44400de..3b4562b 100644
 +   struct { uint32_t fence_id, ctx_id; LARGE_INTEGER start; bool pending; } fences[256];
 +   unsigned fence_count[GAMER_STAT_CONTEXTS], fence_slow[GAMER_STAT_CONTEXTS];
 +   double fence_ms[GAMER_STAT_CONTEXTS], fence_max_ms[GAMER_STAT_CONTEXTS];
++   uint32_t last_ctx_id;             /* whose commands ran last */
  } gamer_stats = { .enabled = -1 };
  
  static bool gamer_stats_enabled(void)
-@@ -127,6 +131,21 @@ static void gamer_stats_add(uint32_t ctx_id, LARGE_INTEGER start)
+@@ -107,6 +112,7 @@ static void gamer_stats_add(uint32_t ctx_id, LARGE_INTEGER start)
+       if (ms > gamer_stats.poll_max_ms)
+          gamer_stats.poll_max_ms = ms;
+    } else if (ctx_id < GAMER_STAT_CONTEXTS) {
++      gamer_stats.last_ctx_id = ctx_id;
+       gamer_stats.calls[ctx_id]++;
+       gamer_stats.ms[ctx_id] += ms;
+       if (ms >= 1.0)
+@@ -127,6 +133,21 @@ static void gamer_stats_add(uint32_t ctx_id, LARGE_INTEGER start)
                   gamer_stats.ms[i] / gamer_stats.calls[i], gamer_stats.max_ms[i],
                   1000.0 * gamer_stats.slow[i] / window_ms);
     }
@@ -50,14 +59,16 @@ index 44400de..3b4562b 100644
     virgl_info("main thread: poll: %.1f%% of the thread, %.0f calls/s, max %.1f ms\n",
                100.0 * gamer_stats.poll_ms / window_ms,
                1000.0 * gamer_stats.poll_calls / window_ms, gamer_stats.poll_max_ms);
-@@ -139,6 +158,44 @@ static void gamer_stats_add(uint32_t ctx_id, LARGE_INTEGER start)
+@@ -139,6 +160,46 @@ static void gamer_stats_add(uint32_t ctx_id, LARGE_INTEGER start)
     gamer_stats.window_start = now;
  }
  
-+/* A fence on the shared timeline was asked for by ctx_id. */
-+static void gamer_stats_fence_created(uint32_t fence_id, uint32_t ctx_id)
++/* A fence on the shared timeline was asked for. QEMU asks right after the
++ * commands the fence follows, and does not say which context they were for. */
++static void gamer_stats_fence_created(uint32_t fence_id)
 +{
 +   unsigned slot = fence_id % 256;
++   uint32_t ctx_id = gamer_stats.last_ctx_id;
 +
 +   gamer_stats.fences[slot].fence_id = fence_id;
 +   gamer_stats.fences[slot].ctx_id = ctx_id;
@@ -95,21 +106,16 @@ index 44400de..3b4562b 100644
  struct global_state {
     bool client_initialized;
     void *cookie;
-@@ -507,10 +564,12 @@ void virgl_renderer_resource_detach_iov(int res_handle, struct iovec **iov_p, in
-    virgl_resource_detach_iov(res);
- }
- 
--int virgl_renderer_create_fence(int client_fence_id, UNUSED uint32_t ctx_id)
-+int virgl_renderer_create_fence(int client_fence_id, uint32_t ctx_id)
+@@ -511,6 +572,8 @@ int virgl_renderer_create_fence(int client_fence_id, UNUSED uint32_t ctx_id)
  {
     TRACE_FUNC();
     const uint32_t fence_id = (uint32_t)client_fence_id;
 +   if (gamer_stats_enabled())
-+      gamer_stats_fence_created(fence_id, ctx_id);
++      gamer_stats_fence_created(fence_id);
     if (state.vrend_initialized)
        return vrend_renderer_create_ctx0_fence(fence_id);
     return EINVAL;
-@@ -696,6 +755,8 @@ static void ctx0_fence_retire(uint64_t fence_id, UNUSED void *retire_data)
+@@ -696,6 +759,8 @@ static void ctx0_fence_retire(uint64_t fence_id, UNUSED void *retire_data)
     // ctx0 fence_id is created from uint32_t but stored internally as uint64_t,
     // so casting back to uint32_t doesn't result in data loss.
     assert((fence_id >> 32) == 0);

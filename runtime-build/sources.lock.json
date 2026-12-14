@@ -230,7 +230,7 @@
       },
       {
         "file": "patches/virglrenderer/0019-test-aid-fence-time-per-context.patch",
-        "sha256": "c7c612737bcf0244730ec8ea45aa69a0ce3f39c37ace2c3b64ae5956dd16c61e"
+        "sha256": "edc817116e834e30ee04894ff0860ca87f08e6be5b0fa00292c4a94ecb5844f8"
       }
     ]
   }
