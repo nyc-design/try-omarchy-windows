@@ -1,0 +1,43 @@
+From 515473e0d4211bd1c3c112b61eec1fe3ef4c6001 Mon Sep 17 00:00:00 2001
+From: nyc-design <neil@tapiavala.com>
+Date: Wed, 16 Dec 2026 06:52:56 +0000
+Subject: [PATCH] venus: give vkCmdSetVertexInputEXT a real address for an
+ empty array
+
+A guest's empty array decodes to NULL, which Vulkan allows when the count
+is 0. AMD's Windows driver (amdvlk64 31.0.21927.6001) reads the attribute
+array anyway and faulted on NULL inside QEMU when Eden set 32 bindings and
+no attributes. A native program usually passes a non-NULL pointer here, so
+the driver never met this case outside a VM.
+---
+ src/venus/vkr_command_buffer.c | 13 +++++++++++--
+ 1 file changed, 11 insertions(+), 2 deletions(-)
+
+diff --git a/src/venus/vkr_command_buffer.c b/src/venus/vkr_command_buffer.c
+index dc42c5a..70b4a23 100644
+--- a/src/venus/vkr_command_buffer.c
++++ b/src/venus/vkr_command_buffer.c
+@@ -881,9 +881,18 @@ static void
+ vkr_dispatch_vkCmdSetVertexInputEXT(UNUSED struct vn_dispatch_context *dispatch,
+                                     struct vn_command_vkCmdSetVertexInputEXT *args)
+ {
++   /* Gamer: an empty array arrives from the guest as NULL, which Vulkan allows.
++    * AMD's Windows driver reads the attribute array even when its count is 0
++    * and crashed QEMU on NULL, so an empty array gets a real address. */
++   static const VkVertexInputBindingDescription2EXT no_binding;
++   static const VkVertexInputAttributeDescription2EXT no_attribute;
++
+    VKR_CMD_CALL(CmdSetVertexInputEXT, args, args->vertexBindingDescriptionCount,
+-                args->pVertexBindingDescriptions, args->vertexAttributeDescriptionCount,
+-                args->pVertexAttributeDescriptions);
++                args->pVertexBindingDescriptions ? args->pVertexBindingDescriptions
++                                                 : &no_binding,
++                args->vertexAttributeDescriptionCount,
++                args->pVertexAttributeDescriptions ? args->pVertexAttributeDescriptions
++                                                   : &no_attribute);
+ }
+ 
+ static void
+-- 
+2.56.1
+

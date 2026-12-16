@@ -227,6 +227,10 @@
       {
         "file": "patches/virglrenderer/0017-low-latency-off-where-the-encoder-overlaps.patch",
         "sha256": "9b32c6ed108040bca9ba01faa415be81b8b0c6ac29786686954f7e4f540a3fb8"
+      },
+      {
+        "file": "patches/virglrenderer/0018-give-set-vertex-input-a-real-address-for-an-empty-array.patch",
+        "sha256": "c39c821672580f55404dcc0435646a33ce5b73f5abfa16a996b42121de2e7121"
       }
     ]
   }
