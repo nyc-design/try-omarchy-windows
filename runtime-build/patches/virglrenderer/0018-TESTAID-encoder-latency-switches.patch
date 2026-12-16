@@ -1,0 +1,89 @@
+From f6258ba639e828acfa82c78f5e452d7c08e0ec25 Mon Sep 17 00:00:00 2001
+From: nyc-design <neil@tapiavala.com>
+Date: Wed, 16 Dec 2026 03:59:11 +0000
+Subject: [PATCH] TESTAID: environment switches for the encoder's low-latency
+ mode and quality-versus-speed
+
+For latency measurements only; not for a release build.
+GAMER_TESTAID_ENCODE_LOW_LATENCY=1/0 forces Media Foundation's low-latency
+mode on or off without the overlap test. GAMER_TESTAID_ENCODE_QUALITY_VS_SPEED
+sets CODECAPI_AVEncCommonQualityVsSpeed (0 best quality, 100 fastest) and
+logs whether the MFT supports it and what it reads back.
+---
+ src/vrend/virgl_video_win32_gpu_input.h | 39 +++++++++++++++++++++++++
+ 1 file changed, 39 insertions(+)
+
+diff --git a/src/vrend/virgl_video_win32_gpu_input.h b/src/vrend/virgl_video_win32_gpu_input.h
+index 99d3066..6c29271 100644
+--- a/src/vrend/virgl_video_win32_gpu_input.h
++++ b/src/vrend/virgl_video_win32_gpu_input.h
+@@ -25,6 +25,8 @@ DEFINE_GUID(gamer_CODECAPI_AVEncMPVGOPSize,
+     0x95f31b26, 0x95a4, 0x41aa, 0x93, 0x03, 0x24, 0x6a, 0x7f, 0xc6, 0xee, 0xf1);
+ DEFINE_GUID(gamer_CODECAPI_AVEncVideoForceKeyFrame,
+     0x398c1b98, 0x8353, 0x475a, 0x9e, 0xf2, 0x8f, 0x26, 0x5d, 0x26, 0x03, 0x45);
++DEFINE_GUID(gamer_CODECAPI_AVEncCommonQualityVsSpeed,
++    0x98332df8, 0x03cd, 0x476b, 0x89, 0xfa, 0x3f, 0x9e, 0x44, 0x2d, 0xec, 0x9f);
+ 
+ typedef PROC   (WINAPI *gamer_pfn_wglGetProcAddress)(LPCSTR);
+ typedef HGLRC  (WINAPI *gamer_pfn_wglGetCurrentContext)(void);
+@@ -1064,6 +1066,38 @@ static void gamer_codec_api_set(struct virgl_video_codec *codec,
+     ICodecAPI_SetValue(codec->codec_api, property, &variant);
+ }
+ 
++/* TESTAID, for latency measurements only: GAMER_TESTAID_ENCODE_QUALITY_VS_SPEED
++ * (0 = best quality, 100 = fastest) sets CODECAPI_AVEncCommonQualityVsSpeed and
++ * logs whether the MFT supports it, took it, and what it reads back. */
++static void gamer_testaid_quality_vs_speed(struct virgl_video_codec *codec)
++{
++    const char *setting = getenv("GAMER_TESTAID_ENCODE_QUALITY_VS_SPEED");
++    VARIANT variant;
++    HRESULT supported, set, get;
++
++    VariantInit(&variant);
++    supported = ICodecAPI_IsSupported(codec->codec_api,
++                                      &gamer_CODECAPI_AVEncCommonQualityVsSpeed);
++    get = ICodecAPI_GetValue(codec->codec_api,
++                             &gamer_CODECAPI_AVEncCommonQualityVsSpeed, &variant);
++    virgl_info("virgl_video_win32: TESTAID quality-vs-speed supported 0x%lx, "
++               "default 0x%lx value %lu\n", (unsigned long)supported,
++               (unsigned long)get, (unsigned long)variant.ulVal);
++    if (!setting)
++        return;
++    VariantInit(&variant);
++    variant.vt = VT_UI4;
++    variant.ulVal = (ULONG)atoi(setting);
++    set = ICodecAPI_SetValue(codec->codec_api,
++                             &gamer_CODECAPI_AVEncCommonQualityVsSpeed, &variant);
++    VariantInit(&variant);
++    get = ICodecAPI_GetValue(codec->codec_api,
++                             &gamer_CODECAPI_AVEncCommonQualityVsSpeed, &variant);
++    virgl_info("virgl_video_win32: TESTAID quality-vs-speed set %s 0x%lx, "
++               "read back 0x%lx value %lu\n", setting, (unsigned long)set,
++               (unsigned long)get, (unsigned long)variant.ulVal);
++}
++
+ /* Prepares a freshly activated hardware MFT for GPU input: unlocks an
+  * asynchronous MFT, requires D3D11 awareness, binds g_vid.device through a
+  * DXGI device manager, and asks for CBR without B-frames. Returns S_OK or the
+@@ -1115,6 +1149,7 @@ static HRESULT gamer_encoder_prepare(struct virgl_video_codec *codec)
+          * encoder_set_types() sets. */
+         if (codec->encoder_overlap)
+             gamer_codec_api_set(codec, &VIRGL_MF_LOW_LATENCY, 0);
++        gamer_testaid_quality_vs_speed(codec);
+     }
+     return S_OK;
+ }
+@@ -1227,6 +1262,10 @@ static bool gamer_encoder_overlaps(const GUID *output_guid, unsigned width,
+     struct virgl_video_codec *probe;
+     bool overlaps = false;
+ 
++    /* TESTAID, for latency measurements only: GAMER_TESTAID_ENCODE_LOW_LATENCY=1
++     * keeps low-latency mode on, =0 turns it off, both without the test. */
++    if (getenv("GAMER_TESTAID_ENCODE_LOW_LATENCY"))
++        return atoi(getenv("GAMER_TESTAID_ENCODE_LOW_LATENCY")) == 0;
+     if (*result)
+         return *result == 2;
+     *result = 1;
+-- 
+2.56.1
+
