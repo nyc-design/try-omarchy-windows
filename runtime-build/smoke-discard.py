@@ -2,12 +2,13 @@
 """Check discard on disposable Windows raw files using the built QEMU in argv[1]."""
 
 import ctypes
-import json
+import runpy
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 
+VM = runpy.run_path(str(Path(__file__).with_name('smoke-memory.py')))['VM']
 qemu = Path(sys.argv[1]).resolve(strict=True)
 allocated = ctypes.WinDLL('kernel32', use_last_error=True).GetCompressedFileSizeW
 allocated.argtypes = [ctypes.c_wchar_p, ctypes.c_void_p]
@@ -28,20 +29,13 @@ for aio, sparse, discard in [('threads', False, 'unmap'), ('threads', True, 'ign
         if before == 0xffffffff or before < len(middle):
             raise RuntimeError('The test disk must start with the full discard range allocated')
 
-        # Use a relative filename so Windows paths cannot become QEMU options.
-        drive = f'file=test.raw,if=none,id=data,format=raw,cache=none,aio={aio},discard={discard}'
-        requests = [{'execute': 'qmp_capabilities'}]
-        for operation in ['discard 19M 1M', 'discard 1M 16M', 'discard 1M 16M', 'flush']:
-            requests.append({'execute': 'human-monitor-command',
-                             'arguments': {'command-line': f'qemu-io data "{operation}"'}})
-        requests.append({'execute': 'quit'})
-        result = subprocess.run([qemu, '-machine', 'none,accel=tcg', '-display', 'none', '-nodefaults',
-                                 '-S', '-qmp', 'stdio', '-drive', drive], cwd=folder, text=True,
-                                input=''.join(json.dumps(item) + '\n' for item in requests),
-                                stdout=subprocess.PIPE, timeout=30, check=True)
-        replies = [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
-        if any('error' in reply for reply in replies) or sum('return' in reply for reply in replies) < len(requests) - 1:
-            raise RuntimeError(f'Incomplete QEMU monitor commands: {replies}')
+        filename = str(disk).replace(',', ',,')
+        drive = f'file={filename},if=none,id=data,format=raw,cache=none,aio={aio},discard={discard}'
+        with VM(qemu, ['-drive', drive]) as machine:
+            for operation in ['discard 19M 1M', 'discard 1M 16M', 'discard 1M 16M', 'flush']:
+                machine.call('human-monitor-command', {'command-line': f'qemu-io data "{operation}"'})
+            machine.call('quit')
+            machine.process.wait(timeout=10)
 
         release = sparse and discard == 'unmap'
         expected = left + (bytes(len(middle)) if release else middle) + right
