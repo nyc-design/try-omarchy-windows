@@ -227,6 +227,10 @@
       {
         "file": "patches/virglrenderer/0017-low-latency-off-where-the-encoder-overlaps.patch",
         "sha256": "9b32c6ed108040bca9ba01faa415be81b8b0c6ac29786686954f7e4f540a3fb8"
+      },
+      {
+        "file": "patches/virglrenderer/0018-TESTAID-log-vertex-input.patch",
+        "sha256": "4972eae285a397427fef054bee236469fc5aaf47785ad0db6f5854e6d026778c"
       }
     ]
   }
