@@ -1,0 +1,113 @@
+diff --git a/block/file-win32.c b/block/file-win32.c
+--- a/block/file-win32.c
++++ b/block/file-win32.c
+@@ -443,6 +443,101 @@
+     return paio_submit(bs, s->hfile, 0, NULL, 0, cb, opaque, QEMU_AIO_FLUSH);
+ }
+ 
++typedef struct RawDiscardRequest {
++    HANDLE file;
++    FILE_ZERO_DATA_INFORMATION range;
++    bool overlapped;
++} RawDiscardRequest;
++
++/* OUTLINED: raw_discard_worker */
++static int raw_discard_worker(void *opaque)
++{
++    /* Release a discarded range. The request in opaque holds the open file handle and the exact byte range from the guest. */
++
++    RawDiscardRequest *request = opaque;
++    BY_HANDLE_FILE_INFORMATION info;
++    OVERLAPPED operation = { 0 };
++    HANDLE event = NULL;
++    DWORD returned, error;
++    BOOL completed;
++
++    /* Check that the open handle refers to a sparse regular file and that the entire range fits within the current file size. */
++    if (GetFileType(request->file) != FILE_TYPE_DISK) {
++        return -ENOTSUP;
++    }
++    if (!GetFileInformationByHandle(request->file, &info)) {
++        return -EIO;
++    }
++    if (!(info.dwFileAttributes & FILE_ATTRIBUTE_SPARSE_FILE) ||
++        (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY |
++                                  FILE_ATTRIBUTE_DEVICE |
++                                  FILE_ATTRIBUTE_REPARSE_POINT))) {
++        return -ENOTSUP;
++    }
++    if ((uint64_t)request->range.BeyondFinalZero.QuadPart >
++        (((uint64_t)info.nFileSizeHigh << 32) | info.nFileSizeLow)) {
++        return -EINVAL;
++    }
++
++    /* Ask Windows to zero only that range with FSCTL_SET_ZERO_DATA, without changing file length or sparse attributes. */
++
++    if (request->overlapped) {
++        event = CreateEvent(NULL, TRUE, FALSE, NULL);
++        if (!event) {
++            return -EIO;
++        }
++        /* The low bit suppresses a completion packet for this private event. */
++        operation.hEvent = (HANDLE)((uintptr_t)event | 1);
++    }
++    completed = DeviceIoControl(request->file, FSCTL_SET_ZERO_DATA,
++                                &request->range, sizeof(request->range),
++                                NULL, 0, &returned, event ? &operation : NULL);
++    error = completed ? ERROR_SUCCESS : GetLastError();
++
++    /* Wait for any asynchronous completion without sending the request to QEMU's read and write completion queue. */
++    if (event && error == ERROR_IO_PENDING) {
++        completed = GetOverlappedResult(request->file, &operation,
++                                        &returned, TRUE);
++        error = completed ? ERROR_SUCCESS : GetLastError();
++    }
++
++    /* Release the request's event and distinguish unsupported operations from actual I/O failures. */
++    if (event) {
++        CloseHandle(event);
++    }
++    if (error == ERROR_NOT_SUPPORTED || error == ERROR_INVALID_FUNCTION) {
++        return -ENOTSUP;
++    }
++    return completed ? 0 : -EIO;
++}
++
++/* OUTLINED: raw_co_pdiscard */
++static int coroutine_fn raw_co_pdiscard(BlockDriverState *bs, int64_t offset, int64_t bytes)
++{
++    /* Discard bytes starting at offset in the file identified by bs. This callback belongs only to the file driver, never the host device driver. */
++
++    BDRVRawState *state = bs->opaque;
++    RawDiscardRequest request;
++
++    /* Reject invalid ranges before adding the byte count to the offset and skip empty requests. */
++    if (offset < 0 || bytes < 0 || offset > INT64_MAX - bytes) {
++        return -EINVAL;
++    }
++    if (!bytes) {
++        return 0;
++    }
++    if (state->type != FTYPE_FILE || !(bs->open_flags & BDRV_O_UNMAP)) {
++        return -ENOTSUP;
++    }
++
++    /* Submit the range to QEMU's thread pool and return the worker's result to the block layer. */
++    request.file = state->hfile;
++    request.overlapped = state->aio != NULL;
++    request.range.FileOffset.QuadPart = offset;
++    request.range.BeyondFinalZero.QuadPart = offset + bytes;
++    return thread_pool_submit_co(raw_discard_worker, &request);
++}
++
+ static void raw_close(BlockDriverState *bs)
+ {
+     BDRVRawState *s = bs->opaque;
+@@ -727,6 +822,7 @@
+     .bdrv_aio_preadv    = raw_aio_preadv,
+     .bdrv_aio_pwritev   = raw_aio_pwritev,
+     .bdrv_aio_flush     = raw_aio_flush,
++    .bdrv_co_pdiscard   = raw_co_pdiscard,
+ 
+     .bdrv_co_truncate   = raw_co_truncate,
+     .bdrv_co_getlength  = raw_co_getlength,

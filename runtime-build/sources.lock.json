@@ -149,6 +149,10 @@
       {
         "file": "patches/qemu/0035-keep-ring-fences-from-retiring-shared-timeline-fences.patch",
         "sha256": "dc868c18a92edfaf9f6c98833f2a2b60465c1451b6fe75fe59241fb76ccae6fb"
+      },
+      {
+        "file": "patches/qemu/0036-reclaim-discarded-sparse-file-ranges.patch",
+        "sha256": "2d32845bd8725dfce2cfb83dd074850a809b2c7c04cf9f25476701afa68a1268"
       }
     ]
   },
